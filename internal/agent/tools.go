@@ -1,13 +1,16 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,7 +25,8 @@ const (
 	maxTimeout     = 30 * time.Minute
 )
 
-func builtinTools(root *os.Root, dir string) []Tool {
+// builtinTools runs bash in box, or directly when box is nil.
+func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 	return []Tool{
 		{
 			Name:        "bash",
@@ -32,7 +36,7 @@ func builtinTools(root *os.Root, dir string) []Tool {
 				"timeout_seconds": prop("integer", "Kill the command after this long (default 120, max 1800)"),
 			}),
 			Kind: acp.ToolKindExecute,
-			Run:  func(ctx context.Context, args json.RawMessage) (string, error) { return runBash(ctx, dir, args) },
+			Run:  func(ctx context.Context, args json.RawMessage) (string, error) { return runBash(ctx, dir, box, args) },
 		},
 		{
 			Name:        "read_file",
@@ -43,12 +47,21 @@ func builtinTools(root *os.Root, dir string) []Tool {
 		},
 		{
 			Name:        "write_file",
-			Description: "Create or overwrite a file in the working directory. Creates parent directories.",
+			Description: "Create or overwrite a file in the working directory. Creates parent directories. To change part of a file, use edit_file.",
 			Schema: object([]string{"path", "content"}, map[string]any{
 				"path": prop("string", "File path"), "content": prop("string", "The whole new file content"),
 			}),
 			Kind: acp.ToolKindEdit,
 			Run:  func(_ context.Context, args json.RawMessage) (string, error) { return writeFile(root, dir, args) },
+		},
+		{
+			Name:        "edit_file",
+			Description: "Replace one piece of text in a file in the working directory. The old text must occur exactly once, so include enough around it.",
+			Schema: object([]string{"path", "old", "new"}, map[string]any{
+				"path": prop("string", "File path"), "old": prop("string", "The exact text to replace"), "new": prop("string", "The text to put in its place"),
+			}),
+			Kind: acp.ToolKindEdit,
+			Run:  func(_ context.Context, args json.RawMessage) (string, error) { return editFile(root, dir, args) },
 		},
 	}
 }
@@ -61,7 +74,7 @@ func prop(kind, description string) map[string]any {
 	return map[string]any{"type": kind, "description": description}
 }
 
-func runBash(ctx context.Context, dir string, raw json.RawMessage) (string, error) {
+func runBash(ctx context.Context, dir string, box *sandbox, raw json.RawMessage) (string, error) {
 	var args struct {
 		Command string `json:"command"`
 		Timeout int    `json:"timeout_seconds"`
@@ -76,8 +89,11 @@ func runBash(ctx context.Context, dir string, raw json.RawMessage) (string, erro
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-c", args.Command)
+	if box != nil {
+		cmd = box.command(ctx, args.Command)
+	}
 	cmd.Dir = dir
-	cmd.Env = childEnv()
+	cmd.Env = bashEnv()
 	// Own process group, so a timeout or cancel also kills what bash started.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -98,7 +114,12 @@ func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", err
 	}
-	f, err := root.Open(relative(dir, args.Path))
+	return readText(root, relative(dir, args.Path))
+}
+
+// readText returns up to maxOutput bytes of a file.
+func readText(root *os.Root, path string) (string, error) {
+	f, err := root.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -125,6 +146,11 @@ func writeFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("content is required")
 	}
 	path := relative(dir, args.Path)
+	// read_file and bash cut their output at maxOutput, so the model has not seen
+	// such a file whole and would delete the rest.
+	if info, err := root.Stat(path); err == nil && info.Size() > maxOutput {
+		return "", errors.New("refused: the file is too large to have been read whole; change it with edit_file or bash")
+	}
 	if err := root.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
@@ -132,6 +158,38 @@ func writeFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("wrote %d bytes", len(*args.Content)), nil
+}
+
+func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
+	var args struct {
+		Path string  `json:"path"`
+		Old  string  `json:"old"`
+		New  *string `json:"new"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", err
+	}
+	if args.Old == "" || args.New == nil {
+		return "", errors.New("old and new are required, and old cannot be empty")
+	}
+	path := relative(dir, args.Path)
+	data, err := root.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	old := []byte(args.Old)
+	at := bytes.Index(data, old)
+	if at < 0 {
+		return "", errors.New("the old text is not in the file")
+	}
+	if bytes.LastIndex(data, old) != at {
+		return "", errors.New("the old text occurs more than once; include more of the text around it")
+	}
+	out := string(data[:at]) + *args.New + string(data[at+len(old):])
+	if err := root.WriteFile(path, []byte(out), 0o644); err != nil {
+		return "", err
+	}
+	return "edited", nil
 }
 
 // relative turns an absolute path into one relative to dir; os.Root then
@@ -145,7 +203,21 @@ func relative(dir, path string) string {
 	return path
 }
 
-// childEnv is the environment for commands and MCP servers: ours, minus the model key.
+// bashEnv keeps our environment, which may hold tokens, away from commands the
+// model writes. AGENTH_PASS_ENV names more variables to pass on.
+func bashEnv() []string {
+	pass := strings.Split("PATH,HOME,USER,LANG,TZ,TMPDIR,"+os.Getenv("AGENTH_PASS_ENV"), ",")
+	env := []string{"CI=true", "DEBIAN_FRONTEND=noninteractive", "NO_COLOR=1"}
+	for _, kv := range childEnv() {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "LC_") || slices.Contains(pass, name) {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// childEnv is the environment for MCP servers: ours, minus the model key.
 func childEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {

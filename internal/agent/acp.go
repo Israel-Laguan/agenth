@@ -74,7 +74,7 @@ func (a *acpAgent) Initialize(context.Context, acp.InitializeRequest) (acp.Initi
 
 func (a *acpAgent) NewSession(ctx context.Context, p acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	servers := append(append([]acp.McpServer{}, a.servers...), p.McpServers...)
-	inner, err := NewSession(ctx, a.llm, p.Cwd, servers)
+	inner, err := NewSession(ctx, a.llm, Options{Dir: p.Cwd, Servers: servers})
 	if err != nil {
 		return acp.NewSessionResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
 	}
@@ -121,6 +121,10 @@ func (a *acpAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptR
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	case ctx.Err() != nil:
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+	case errors.Is(err, ErrStuck):
+		// ACP has no stop reason for this, so the text says why.
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: p.SessionId, Update: acp.UpdateAgentMessageText(err.Error())})
+		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests}, nil
 	case errors.Is(err, ErrMaxTurns):
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests}, nil
 	case errors.Is(err, ErrMaxTokens):

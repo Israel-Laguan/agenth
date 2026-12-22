@@ -16,6 +16,8 @@ type LLM struct {
 	BaseURL string
 	APIKey  string
 	Model   string
+	// ContextTokens is roughly how much history to send; 0 means no limit.
+	ContextTokens int
 }
 
 type message struct {
@@ -54,13 +56,7 @@ var (
 func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (completion, error) {
 	req := map[string]any{"model": l.Model, "messages": messages}
 	if len(tools) > 0 {
-		defs := make([]any, len(tools))
-		for i, t := range tools {
-			defs[i] = map[string]any{"type": "function", "function": map[string]any{
-				"name": t.Name, "description": t.Description, "parameters": t.Schema,
-			}}
-		}
-		req["tools"] = defs
+		req["tools"] = toolDefs(tools)
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -77,6 +73,16 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		case <-time.After(retryDelay << (attempt - 1)):
 		}
 	}
+}
+
+func toolDefs(tools []Tool) []any {
+	defs := make([]any, len(tools))
+	for i, t := range tools {
+		defs[i] = map[string]any{"type": "function", "function": map[string]any{
+			"name": t.Name, "description": t.Description, "parameters": t.Schema,
+		}}
+	}
+	return defs
 }
 
 // post sends one request; retry reports whether the failure may be temporary.

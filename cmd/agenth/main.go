@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -28,14 +29,21 @@ Usage:
 Options:
   -C dir        working directory for -p and -f (default ".")
   -mcp file     JSON file with "mcpServers" to connect
+  -net          give sandboxed commands network access
+  -no-sandbox   run commands without the sandbox
   -h            show this help
 
 Environment:
   AGENTH_MODEL      model name (required)
   AGENTH_API_KEY    key for the model API, if it needs one
   AGENTH_BASE_URL   OpenAI-compatible API (default https://api.openai.com/v1)
+  AGENTH_CONTEXT_TOKENS
+                    drop old tool results past about this size (default 100000)
+  AGENTH_PASS_ENV   more variables commands may see, as A,B (others are hidden)
 
-With -p and -f, commands run without asking. Over ACP, the parent is asked first.
+With -p and -f, commands run without asking, in a bubblewrap sandbox (Linux):
+they can only write to the working directory and a private /tmp, with no network.
+Over ACP there is no sandbox, and the parent is asked first.
 `
 
 func main() {
@@ -58,6 +66,8 @@ func run(ctx context.Context, args []string) error {
 	prompt := flags.String("p", "", "")
 	file := flags.String("f", "", "")
 	dir := flags.String("C", ".", "")
+	net := flags.Bool("net", false, "")
+	noSandbox := flags.Bool("no-sandbox", false, "")
 	mcpFile := flags.String("mcp", "", "")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -69,14 +79,23 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("unexpected argument %q (see agenth -h)", flags.Arg(0))
 	case set["p"] && set["f"]:
 		return errors.New("use -p or -f, not both")
+	case *net && *noSandbox:
+		return errors.New("-net is for the sandbox, so it cannot go with -no-sandbox")
 	}
 
-	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
+	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL"), ContextTokens: 100_000}
 	if llm.BaseURL == "" {
 		llm.BaseURL = "https://api.openai.com/v1"
 	}
 	if llm.Model == "" {
 		return errors.New("AGENTH_MODEL is not set (see agenth -h)")
+	}
+	if v := os.Getenv("AGENTH_CONTEXT_TOKENS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("AGENTH_CONTEXT_TOKENS must be a positive number, not %q", v)
+		}
+		llm.ContextTokens = n
 	}
 	var servers []acp.McpServer
 	if *mcpFile != "" {
@@ -89,6 +108,9 @@ func run(ctx context.Context, args []string) error {
 	if !set["p"] && !set["f"] {
 		if set["C"] {
 			return errors.New("-C needs -p or -f: over ACP the parent picks the directory")
+		}
+		if set["net"] || set["no-sandbox"] {
+			return errors.New("-net and -no-sandbox need -p or -f: over ACP there is no sandbox")
 		}
 		status("ready, waiting for ACP on stdin (model %s)", llm.Model)
 		agent.ServeACP(ctx, llm, servers, os.Stdin, os.Stdout)
@@ -104,11 +126,11 @@ func run(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*prompt) == "" {
 		return errors.New("the prompt is empty")
 	}
-	return runOnce(ctx, llm, *dir, servers, *prompt)
+	return runOnce(ctx, llm, agent.Options{Dir: *dir, Servers: servers, Sandbox: !*noSandbox, Net: *net}, *prompt)
 }
 
-func runOnce(ctx context.Context, llm agent.LLM, dir string, servers []acp.McpServer, prompt string) error {
-	s, err := agent.NewSession(ctx, llm, dir, servers)
+func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt string) error {
+	s, err := agent.NewSession(ctx, llm, opts)
 	if err != nil {
 		return err
 	}
