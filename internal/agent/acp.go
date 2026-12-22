@@ -117,11 +117,12 @@ func (a *acpAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptR
 
 	_, err = s.Run(ctx, prompt, a.observer(ctx, p.SessionId, s))
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, ErrCommandFailed):
+		// The parent has the reply and saw the command fail, so it can judge.
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	case ctx.Err() != nil:
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
-	case errors.Is(err, ErrStuck):
+	case errors.Is(err, ErrStuck), errors.Is(err, ErrFailing):
 		// ACP has no stop reason for this, so the text says why.
 		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: p.SessionId, Update: acp.UpdateAgentMessageText(err.Error())})
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests}, nil

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -117,12 +118,12 @@ func TestPromptRunsToolsAndPrintsOnlyTheReply(t *testing.T) {
 		use("write_file", map[string]any{"path": "sub/a.txt", "content": "hello"}),
 		use("read_file", map[string]any{"path": "../outside"}),
 		use("bash", map[string]any{"command": `cat sub/a.txt; echo " key:$AGENTH_API_KEY."; exit 3`}),
-		say("too early"), say("all done"))
+		say("too early"), use("bash", map[string]any{"command": "true"}), say("all done"))
 	stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "do it", "-C", dir))
 	if err != nil || stdout != "all done\n" {
 		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
 	}
-	if want := "agenth: working (model fake)\nagenth: done (5 turns, 25 tokens)\n"; stderr != want {
+	if want := "agenth: working (model fake)\nagenth: done (6 turns, 30 tokens)\n"; stderr != want {
 		t.Errorf("stderr %q, want %q", stderr, want)
 	}
 	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed"} {
@@ -178,6 +179,7 @@ func TestStartupErrors(t *testing.T) {
 		"-C needs -p or -f: over": {"-C", "/"},
 		"cannot go with":          {"-net", "-no-sandbox", "-p", "x"},
 		"over ACP there is no":    {"-net"},
+		"-require-change needs":   {"-require-change"},
 		"directory cannot be /":   {"-p", "x", "-C", "/"},
 	} {
 		stdout, stderr, err := output(agenth(m, args...))
@@ -468,7 +470,7 @@ func TestSandbox(t *testing.T) {
 			bash("cat /tmp/note; ls /run | grep -v resolv | head -3; echo end-of-run"),
 			bash(fetch),
 			use("bash", map[string]any{"command": "(sleep 3; touch survived) & wait", "timeout_seconds": 1}),
-			say("ok"), say("ok"))
+			bash("true"), say("ok"))
 		args := []string{"-p", "x", "-C", dir}
 		if net {
 			args = append(args, "-net")
@@ -545,15 +547,16 @@ func TestReminderAfterFailedCommand(t *testing.T) {
 	for name, c := range map[string]struct {
 		replies  []string
 		requests int
+		failed   bool
 	}{
-		"fixed before the end":  {[]string{bash("false"), bash("true"), say("ok")}, 3},
-		"fixed after reminder":  {[]string{bash("false"), say("early"), bash("true"), say("ok")}, 4},
-		"reminded only once":    {[]string{bash("false"), say("early"), bash("false"), say("ok")}, 4},
-		"no command, no remark": {[]string{say("ok")}, 1},
+		"fixed before the end":  {[]string{bash("false"), bash("true"), say("ok")}, 3, false},
+		"fixed after reminder":  {[]string{bash("false"), say("early"), bash("true"), say("ok")}, 4, false},
+		"reminded only once":    {[]string{bash("false"), say("early"), bash("false"), say("ok")}, 4, true},
+		"no command, no remark": {[]string{say("ok")}, 1, false},
 	} {
 		m := newModel(t, c.replies...)
 		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
-		if err != nil || stdout != "ok\n" || m.count() != c.requests {
+		if (err != nil) != c.failed || strings.Contains(stderr, "last command failed") != c.failed || stdout != "ok\n" || m.count() != c.requests {
 			t.Errorf("%s: stdout %q, stderr %q, %d requests, want %d", name, stdout, stderr, m.count(), c.requests)
 		}
 	}
@@ -573,5 +576,91 @@ func TestProjectInstructions(t *testing.T) {
 	_ = os.Symlink("/etc/passwd", path)
 	if _, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", dir)); err == nil || !strings.Contains(stderr, "AGENTS.md") || m.count() != 1 {
 		t.Errorf("stderr %q, err %v, %d requests", stderr, err, m.count())
+	}
+}
+
+func TestPipesAreRefused(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(t,
+		use("read_file", map[string]any{"path": "pipe"}),
+		use("write_file", map[string]any{"path": "pipe", "content": "x"}),
+		use("edit_file", map[string]any{"path": "pipe", "old": "x", "new": "y"}),
+		say("ok"))
+	cmd := agenth(m, "-no-sandbox", "-p", "x", "-C", dir)
+	hung := time.AfterFunc(20*time.Second, func() { _ = cmd.Process.Kill() })
+	defer hung.Stop()
+	_, stderr, err := output(cmd)
+	if n := strings.Count(m.last(), "not a regular file"); err != nil || n != 3 {
+		t.Errorf("%d of 3 tools refused the pipe, stderr %q, err %v", n, stderr, err)
+	}
+}
+
+func TestEmptyAnswers(t *testing.T) {
+	t.Parallel()
+	empty := `{"content":" ","reasoning_content":""}`
+	for name, c := range map[string]struct {
+		replies []string
+		stdout  string
+		failed  bool
+	}{
+		"answer in reasoning_content": {[]string{`{"content":"","reasoning_content":"42"}`}, "42\n", false},
+		"content comes first":         {[]string{`{"content":"42","reasoning_content":"hmm"}`}, "42\n", false},
+		"answers when asked again":    {[]string{empty, say("42")}, "42\n", false},
+		"empty twice":                 {[]string{empty, empty}, "", true},
+	} {
+		m := newModel(t, c.replies...)
+		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+		if (err != nil) != c.failed || strings.Contains(stderr, "empty answer") != c.failed || stdout != c.stdout || m.count() != len(c.replies) {
+			t.Errorf("%s: stdout %q, stderr %q, err %v, %d requests", name, stdout, stderr, err, m.count())
+		}
+	}
+}
+
+func TestRequireChange(t *testing.T) {
+	t.Parallel()
+	bash := func(script string) string { return use("bash", map[string]any{"command": script}) }
+	for name, c := range map[string]struct {
+		replies []string
+		failed  bool
+	}{
+		"nothing done":          {[]string{say("early"), say("ok")}, true},
+		"only .git changed":     {[]string{bash("touch .git/index; cat old"), say("early"), say("ok")}, true},
+		"changed by bash":       {[]string{bash("echo new > old"), say("ok")}, false},
+		"deleted by bash":       {[]string{bash("rm old"), say("ok")}, false},
+		"changed when reminded": {[]string{say("early"), use("write_file", map[string]any{"path": "a/b", "content": "x"}), say("ok")}, false},
+	} {
+		dir := t.TempDir()
+		_ = os.Mkdir(filepath.Join(dir, ".git"), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "old"), []byte("old"), 0o600)
+		m := newModel(t, c.replies...)
+		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-require-change", "-p", "x", "-C", dir))
+		if (err != nil) != c.failed || strings.Contains(stderr, "no file was changed") != c.failed || stdout != "ok\n" || m.count() != len(c.replies) {
+			t.Errorf("%s: stdout %q, stderr %q, err %v, %d requests", name, stdout, stderr, err, m.count())
+		}
+	}
+}
+
+func TestRepeatedFailuresStop(t *testing.T) {
+	t.Parallel()
+	a, b := use("bash", map[string]any{"command": "echo a; false"}), use("nope", nil)
+	edit := use("write_file", map[string]any{"path": "f", "content": "x"})
+	run := func(replies ...string) (*fakeModel, string, error) {
+		m := newModel(t, replies...)
+		_, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+		return m, stderr, err
+	}
+	m, stderr, err := run(a, b, a, b, a, b, a, b, a, b, say("never asked"))
+	if err == nil || !strings.Contains(stderr, "failed for 10 turns") || m.count() != 10 || strings.Count(m.last(), "try a different approach") != 1 {
+		t.Errorf("alternating failures: stderr %q, err %v, %d requests", stderr, err, m.count())
+	}
+	// Failing tests with edits between them are normal work.
+	m, stderr, err = run(a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit,
+		use("bash", map[string]any{"command": "true"}), say("ok"))
+	if err != nil || strings.Contains(m.last(), "try a different approach") {
+		t.Errorf("test and fix: stderr %q, err %v", stderr, err)
 	}
 }

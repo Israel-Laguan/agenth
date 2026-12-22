@@ -31,6 +31,8 @@ Options:
   -mcp file     JSON file with "mcpServers" to connect
   -net          give sandboxed commands network access
   -no-sandbox   run commands without the sandbox
+  -require-change
+                fail if no file in the working directory was changed
   -h            show this help
 
 Environment:
@@ -68,6 +70,7 @@ func run(ctx context.Context, args []string) error {
 	dir := flags.String("C", ".", "")
 	net := flags.Bool("net", false, "")
 	noSandbox := flags.Bool("no-sandbox", false, "")
+	requireChange := flags.Bool("require-change", false, "")
 	mcpFile := flags.String("mcp", "", "")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -112,6 +115,9 @@ func run(ctx context.Context, args []string) error {
 		if set["net"] || set["no-sandbox"] {
 			return errors.New("-net and -no-sandbox need -p or -f: over ACP there is no sandbox")
 		}
+		if set["require-change"] {
+			return errors.New("-require-change needs -p or -f")
+		}
 		status("ready, waiting for ACP on stdin (model %s)", llm.Model)
 		agent.ServeACP(ctx, llm, servers, os.Stdin, os.Stdout)
 		return nil
@@ -126,7 +132,7 @@ func run(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*prompt) == "" {
 		return errors.New("the prompt is empty")
 	}
-	return runOnce(ctx, llm, agent.Options{Dir: *dir, Servers: servers, Sandbox: !*noSandbox, Net: *net}, *prompt)
+	return runOnce(ctx, llm, agent.Options{Dir: *dir, Servers: servers, Sandbox: !*noSandbox, Net: *net, RequireChange: *requireChange}, *prompt)
 }
 
 func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt string) error {

@@ -117,8 +117,20 @@ func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	return readText(root, relative(dir, args.Path))
 }
 
+// checkRegular refuses pipes and devices, which could block forever when opened.
+func checkRegular(root *os.Root, path string) error {
+	info, err := root.Stat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	return err
+}
+
 // readText returns up to maxOutput bytes of a file.
 func readText(root *os.Root, path string) (string, error) {
+	if err := checkRegular(root, path); err != nil {
+		return "", err
+	}
 	f, err := root.Open(path)
 	if err != nil {
 		return "", err
@@ -146,6 +158,9 @@ func writeFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("content is required")
 	}
 	path := relative(dir, args.Path)
+	if err := checkRegular(root, path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	// read_file and bash cut their output at maxOutput, so the model has not seen
 	// such a file whole and would delete the rest.
 	if info, err := root.Stat(path); err == nil && info.Size() > maxOutput {
@@ -173,6 +188,9 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", errors.New("old and new are required, and old cannot be empty")
 	}
 	path := relative(dir, args.Path)
+	if err := checkRegular(root, path); err != nil {
+		return "", err
+	}
 	data, err := root.ReadFile(path)
 	if err != nil {
 		return "", err

@@ -27,11 +27,18 @@ with code 1. `agenth -h` lists the options.
   and can cancel. It is asked before every tool except `read_file`.
 
 - **Limits:** a run stops after 100 turns, or when the same calls give the same
-  results 3 times in a row. Old tool results are dropped once the history passes
+  results 3 times in a row, or when every tool call fails for 10 turns in a row
+  (the model is warned after 5). An MCP call may take 5 minutes. Old tool results are dropped once the history passes
   about `AGENTH_CONTEXT_TOKENS` (default 100000); set it below your model's
   context size.
 - **Failed commands:** if the last command failed when the model says it is done,
-  it is sent back once to fix that or explain it.
+  it is sent back once to fix that or explain it. If the last command still
+  failed after that, the reply is printed but the exit code is 1.
+- **Nothing done:** an empty answer is a failure. With `-require-change`, so is a
+  run after which no file in the working directory has changed (`.git` does not
+  count, but files that commands generate do).
+- **Rate limits:** a 429 is retried for about a minute, or as `Retry-After` says.
+  If that is over 5 minutes, the run fails at once.
 - **Project instructions:** `AGENTS.md` in the working directory is added to the
   system prompt.
 - **Environment:** commands see only basic variables such as `PATH` and `HOME`,

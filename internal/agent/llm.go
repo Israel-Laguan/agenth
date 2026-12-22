@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,15 +39,24 @@ type toolCall struct {
 
 type completion struct {
 	Choices []struct {
-		Message      message `json:"message"`
-		FinishReason string  `json:"finish_reason"`
+		Message struct {
+			message
+			ReasoningContent string `json:"reasoning_content"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
 		TotalTokens int `json:"total_tokens"`
 	} `json:"usage"`
 }
 
-const llmAttempts = 4
+const (
+	llmAttempts = 4
+	// Waits double from retryDelay, so these cover limits that reset each minute.
+	rateLimitAttempts = 7
+	// A longer Retry-After is a spent quota rather than a burst: fail at once.
+	maxRetryAfter = 5 * time.Minute
+)
 
 var (
 	llmClient  = &http.Client{Timeout: 10 * time.Minute}
@@ -63,14 +73,17 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		return completion{}, err
 	}
 	for attempt := 1; ; attempt++ {
-		out, retry, err := l.post(ctx, body)
-		if err == nil || !retry || attempt == llmAttempts || ctx.Err() != nil {
+		out, attempts, wait, err := l.post(ctx, body)
+		if err == nil || attempt >= attempts || ctx.Err() != nil {
 			return out, err
+		}
+		if wait > maxRetryAfter {
+			return out, fmt.Errorf("%w (retry after %s)", err, wait.Round(time.Second))
 		}
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
-		case <-time.After(retryDelay << (attempt - 1)):
+		case <-time.After(max(wait, retryDelay<<(attempt-1))):
 		}
 	}
 }
@@ -85,12 +98,25 @@ func toolDefs(tools []Tool) []any {
 	return defs
 }
 
-// post sends one request; retry reports whether the failure may be temporary.
-func (l LLM) post(ctx context.Context, body []byte) (out completion, retry bool, err error) {
+// retryAfter reads a Retry-After header, in seconds or as a date; 0 if there is none.
+func retryAfter(h http.Header) time.Duration {
+	v := h.Get("Retry-After")
+	if n, err := strconv.Atoi(v); err == nil {
+		return time.Duration(n) * time.Second
+	}
+	if at, err := http.ParseTime(v); err == nil {
+		return time.Until(at)
+	}
+	return 0
+}
+
+// post sends one request. After a failure, attempts is how many tries in all
+// that kind of failure is worth, and wait is how long the API asked us to wait.
+func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts int, wait time.Duration, err error) {
 	url := strings.TrimRight(l.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return out, false, err
+		return out, 0, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if l.APIKey != "" {
@@ -98,22 +124,27 @@ func (l LLM) post(ctx context.Context, body []byte) (out completion, retry bool,
 	}
 	resp, err := llmClient.Do(req)
 	if err != nil {
-		return out, true, err
+		return out, llmAttempts, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return out, true, err
+		return out, llmAttempts, 0, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return out, retry, fmt.Errorf("model API: %s: %s", resp.Status, bytes.TrimSpace(data[:min(len(data), 500)]))
+		switch {
+		case resp.StatusCode == http.StatusTooManyRequests:
+			attempts = rateLimitAttempts
+		case resp.StatusCode >= 500:
+			attempts = llmAttempts
+		}
+		return out, attempts, retryAfter(resp.Header), fmt.Errorf("model API: %s: %s", resp.Status, bytes.TrimSpace(data[:min(len(data), 500)]))
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
-		return out, false, fmt.Errorf("model API: decode response: %w", err)
+		return out, 0, 0, fmt.Errorf("model API: decode response: %w", err)
 	}
 	if len(out.Choices) == 0 {
-		return out, false, fmt.Errorf("model API: response has no choices")
+		return out, 0, 0, fmt.Errorf("model API: response has no choices")
 	}
-	return out, false, nil
+	return out, 0, 0, nil
 }
