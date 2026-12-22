@@ -17,6 +17,7 @@ import (
 type sandbox struct {
 	dir, tmp string
 	net      bool
+	profiles string // the real path of the file with the API keys, or ""
 }
 
 // newSandbox fails if commands cannot run in the sandbox on this machine.
@@ -24,11 +25,15 @@ func newSandbox(ctx context.Context, dir string, net bool) (*sandbox, error) {
 	if dir == "/" {
 		return nil, errors.New("sandbox: the working directory cannot be /, that would make the whole disk writable")
 	}
+	profiles, err := findProfiles(dir)
+	if err != nil {
+		return nil, err
+	}
 	tmp, err := os.MkdirTemp("", "agenth-")
 	if err != nil {
 		return nil, err
 	}
-	b := &sandbox{dir: dir, tmp: tmp, net: net}
+	b := &sandbox{dir: dir, tmp: tmp, net: net, profiles: profiles}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if out, err := b.command(ctx, "true").CombinedOutput(); err != nil {
@@ -37,6 +42,27 @@ func newSandbox(ctx context.Context, dir string, net bool) (*sandbox, error) {
 		return nil, fmt.Errorf("sandbox unavailable: %s; use -no-sandbox to run without it", reason)
 	}
 	return b, nil
+}
+
+// findProfiles looks once, before any command runs, so no command can change a
+// link to make a later one miss the file. In dir, which is writable, a command
+// could also move the file out from under its mask, so that is refused.
+func findProfiles(dir string) (string, error) {
+	path, err := configPath()
+	if err != nil {
+		return "", nil // no home, so no profiles
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("sandbox: %w", err)
+	}
+	if rel, err := filepath.Rel(dir, target); err == nil && filepath.IsLocal(rel) {
+		return "", fmt.Errorf("sandbox: the working directory %s contains your API keys (%s); use a project directory", dir, target)
+	}
+	return target, nil
 }
 
 func (b *sandbox) command(ctx context.Context, script string) *exec.Cmd {
@@ -58,7 +84,11 @@ func (b *sandbox) command(ctx context.Context, script string) *exec.Cmd {
 			args = append(args, "--ro-bind", conf, conf)
 		}
 	}
-	args = append(args, "--bind", b.dir, b.dir, "--chdir", b.dir, "--", "bash", "-c", script)
+	args = append(args, "--bind", b.dir, b.dir)
+	if b.profiles != "" {
+		args = append(args, "--ro-bind", "/dev/null", b.profiles)
+	}
+	args = append(args, "--chdir", b.dir, "--", "bash", "-c", script)
 	return exec.CommandContext(ctx, "bwrap", args...)
 }
 

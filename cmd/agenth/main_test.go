@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func newModel(t *testing.T, replies ...string) *fakeModel {
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"choices":[{"message":%s}],"usage":{"total_tokens":5}}`, reply)
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":%s}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`, reply)
 	}))
 	t.Cleanup(m.Close)
 	return m
@@ -117,15 +118,15 @@ func TestPromptRunsToolsAndPrintsOnlyTheReply(t *testing.T) {
 		use("write_file", map[string]any{"path": "sub/a.txt", "content": "hello"}),
 		use("read_file", map[string]any{"path": "../outside"}),
 		use("bash", map[string]any{"command": `cat sub/a.txt; echo " key:$AGENTH_API_KEY."; exit 3`}),
-		say("too early"), say("all done"))
+		say("too early"), use("bash", map[string]any{"command": "true"}), say("all done"))
 	stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "do it", "-C", dir))
 	if err != nil || stdout != "all done\n" {
 		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
 	}
-	if want := "agenth: working (model fake)\nagenth: done (5 turns, 25 tokens)\n"; stderr != want {
+	if want := "agenth: working (model fake)\nagenth: done (6 turns, 30 tokens)\n"; stderr != want {
 		t.Errorf("stderr %q, want %q", stderr, want)
 	}
-	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed"} {
+	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed", "Nobody can answer questions"} {
 		if !strings.Contains(m.last(), want) {
 			t.Errorf("tool results lack %q: %s", want, m.last())
 		}
@@ -178,6 +179,7 @@ func TestStartupErrors(t *testing.T) {
 		"-C needs -p or -f: over": {"-C", "/"},
 		"cannot go with":          {"-net", "-no-sandbox", "-p", "x"},
 		"over ACP there is no":    {"-net"},
+		"-require-change needs":   {"-require-change"},
 		"directory cannot be /":   {"-p", "x", "-C", "/"},
 	} {
 		stdout, stderr, err := output(agenth(m, args...))
@@ -187,6 +189,9 @@ func TestStartupErrors(t *testing.T) {
 	}
 	if stdout, _, err := output(agenth(m, "-h")); err != nil || stdout != usage {
 		t.Errorf("-h printed %q, err %v", stdout, err)
+	}
+	if stdout, _, err := output(agenth(m, "-version")); err != nil || stdout != "agenth dev\n" {
+		t.Errorf("-version printed %q, err %v", stdout, err)
 	}
 }
 
@@ -271,6 +276,9 @@ func TestACPSession(t *testing.T) {
 		if err != nil || r.StopReason != acp.StopReasonEndTurn {
 			t.Fatalf("prompt: %v, %v", r.StopReason, err)
 		}
+		if u := r.Usage; u == nil || u.InputTokens != 6 || u.OutputTokens != 4 || u.TotalTokens != 10 {
+			t.Errorf("usage of this prompt's two turns: %+v", u)
+		}
 	}
 	prompt("order one")
 	if _, err := os.Stat(filepath.Join(dir, "denied")); err == nil {
@@ -290,7 +298,10 @@ func TestACPSession(t *testing.T) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.asked) != 2 || !strings.Contains(p.asked[0], "touch denied") || p.text != "firstsecond" {
+	if strings.Contains(m.last(), "Nobody can answer") {
+		t.Error("the model was told that nobody can answer, but the parent may")
+	}
+	if len(p.asked) != 2 || !strings.Contains(p.asked[0], "touch denied") || !strings.HasPrefix(p.asked[1], "echo__echo.it ") || p.text != "firstsecond" {
 		t.Errorf("asked %q, text %q", p.asked, p.text)
 	}
 	if _, err := conn.CloseSession(ctx, acp.CloseSessionRequest{SessionId: s.SessionId}); err != nil {
@@ -468,7 +479,7 @@ func TestSandbox(t *testing.T) {
 			bash("cat /tmp/note; ls /run | grep -v resolv | head -3; echo end-of-run"),
 			bash(fetch),
 			use("bash", map[string]any{"command": "(sleep 3; touch survived) & wait", "timeout_seconds": 1}),
-			say("ok"), say("ok"))
+			bash("true"), say("ok"))
 		args := []string{"-p", "x", "-C", dir}
 		if net {
 			args = append(args, "-net")
@@ -545,15 +556,16 @@ func TestReminderAfterFailedCommand(t *testing.T) {
 	for name, c := range map[string]struct {
 		replies  []string
 		requests int
+		failed   bool
 	}{
-		"fixed before the end":  {[]string{bash("false"), bash("true"), say("ok")}, 3},
-		"fixed after reminder":  {[]string{bash("false"), say("early"), bash("true"), say("ok")}, 4},
-		"reminded only once":    {[]string{bash("false"), say("early"), bash("false"), say("ok")}, 4},
-		"no command, no remark": {[]string{say("ok")}, 1},
+		"fixed before the end":  {[]string{bash("false"), bash("true"), say("ok")}, 3, false},
+		"fixed after reminder":  {[]string{bash("false"), say("early"), bash("true"), say("ok")}, 4, false},
+		"reminded only once":    {[]string{bash("false"), say("early"), bash("false"), say("ok")}, 4, true},
+		"no command, no remark": {[]string{say("ok")}, 1, false},
 	} {
 		m := newModel(t, c.replies...)
 		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
-		if err != nil || stdout != "ok\n" || m.count() != c.requests {
+		if (err != nil) != c.failed || strings.Contains(stderr, "last command failed") != c.failed || stdout != "ok\n" || m.count() != c.requests {
 			t.Errorf("%s: stdout %q, stderr %q, %d requests, want %d", name, stdout, stderr, m.count(), c.requests)
 		}
 	}
@@ -573,5 +585,184 @@ func TestProjectInstructions(t *testing.T) {
 	_ = os.Symlink("/etc/passwd", path)
 	if _, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", dir)); err == nil || !strings.Contains(stderr, "AGENTS.md") || m.count() != 1 {
 		t.Errorf("stderr %q, err %v, %d requests", stderr, err, m.count())
+	}
+}
+
+func TestPipesAreRefused(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(t,
+		use("read_file", map[string]any{"path": "pipe"}),
+		use("write_file", map[string]any{"path": "pipe", "content": "x"}),
+		use("edit_file", map[string]any{"path": "pipe", "old": "x", "new": "y"}),
+		say("ok"))
+	cmd := agenth(m, "-no-sandbox", "-p", "x", "-C", dir)
+	hung := time.AfterFunc(20*time.Second, func() { _ = cmd.Process.Kill() })
+	defer hung.Stop()
+	_, stderr, err := output(cmd)
+	if n := strings.Count(m.last(), "not a regular file"); err != nil || n != 3 {
+		t.Errorf("%d of 3 tools refused the pipe, stderr %q, err %v", n, stderr, err)
+	}
+}
+
+func TestEmptyAnswers(t *testing.T) {
+	t.Parallel()
+	empty := `{"content":" ","reasoning_content":""}`
+	for name, c := range map[string]struct {
+		replies []string
+		stdout  string
+		failed  bool
+	}{
+		"answer in reasoning_content": {[]string{`{"content":"","reasoning_content":"42"}`}, "42\n", false},
+		"content comes first":         {[]string{`{"content":"42","reasoning_content":"hmm"}`}, "42\n", false},
+		"answers when asked again":    {[]string{empty, say("42")}, "42\n", false},
+		"empty twice":                 {[]string{empty, empty}, "", true},
+	} {
+		m := newModel(t, c.replies...)
+		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+		if (err != nil) != c.failed || strings.Contains(stderr, "empty answer") != c.failed || stdout != c.stdout || m.count() != len(c.replies) {
+			t.Errorf("%s: stdout %q, stderr %q, err %v, %d requests", name, stdout, stderr, err, m.count())
+		}
+	}
+}
+
+func TestRequireChange(t *testing.T) {
+	t.Parallel()
+	bash := func(script string) string { return use("bash", map[string]any{"command": script}) }
+	for name, c := range map[string]struct {
+		replies []string
+		failed  bool
+	}{
+		"nothing done":          {[]string{say("early"), say("ok")}, true},
+		"only .git changed":     {[]string{bash("touch .git/index; cat old"), say("early"), say("ok")}, true},
+		"changed by bash":       {[]string{bash("echo new > old"), say("ok")}, false},
+		"deleted by bash":       {[]string{bash("rm old"), say("ok")}, false},
+		"changed when reminded": {[]string{say("early"), use("write_file", map[string]any{"path": "a/b", "content": "x"}), say("ok")}, false},
+	} {
+		dir := t.TempDir()
+		_ = os.Mkdir(filepath.Join(dir, ".git"), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "old"), []byte("old"), 0o600)
+		m := newModel(t, c.replies...)
+		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-require-change", "-p", "x", "-C", dir))
+		if (err != nil) != c.failed || strings.Contains(stderr, "no file was changed") != c.failed || stdout != "ok\n" || m.count() != len(c.replies) {
+			t.Errorf("%s: stdout %q, stderr %q, err %v, %d requests", name, stdout, stderr, err, m.count())
+		}
+	}
+}
+
+func TestRepeatedFailuresStop(t *testing.T) {
+	t.Parallel()
+	a, b := use("bash", map[string]any{"command": "echo a; false"}), use("nope", nil)
+	edit := use("write_file", map[string]any{"path": "f", "content": "x"})
+	run := func(replies ...string) (*fakeModel, string, error) {
+		m := newModel(t, replies...)
+		_, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+		return m, stderr, err
+	}
+	m, stderr, err := run(a, b, a, b, a, b, a, b, a, b, say("never asked"))
+	if err == nil || !strings.Contains(stderr, "failed for 10 turns") || m.count() != 10 || strings.Count(m.last(), "try a different approach") != 1 {
+		t.Errorf("alternating failures: stderr %q, err %v, %d requests", stderr, err, m.count())
+	}
+	// Failing tests with edits between them are normal work.
+	m, stderr, err = run(a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit, a, edit,
+		use("bash", map[string]any{"command": "true"}), say("ok"))
+	if err != nil || strings.Contains(m.last(), "try a different approach") {
+		t.Errorf("test and fix: stderr %q, err %v", stderr, err)
+	}
+}
+
+func writeProfiles(t *testing.T, home, config string) {
+	t.Helper()
+	_ = os.MkdirAll(filepath.Join(home, ".agenth"), 0o700)
+	if err := os.WriteFile(filepath.Join(home, ".agenth", "config.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProfiles(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	m := newModel(t, say("ok"), say("ok"))
+	run := func(args ...string) (string, error) {
+		cmd := agenth(m, append(args, "-no-sandbox", "-p", "x", "-C", t.TempDir())...)
+		// The profile's key must not go to a URL from the environment, nor the reverse.
+		cmd.Env = append(cmd.Env, "HOME="+home, "AGENTH_BASE_URL=http://127.0.0.1:1", "AGENTH_API_KEY=env-key", "AGENTH_MODEL=env-model", "AGENTH_CONTEXT_TOKENS=bad")
+		_, stderr, err := output(cmd)
+		return stderr, err
+	}
+	if stderr, err := run("-profile", "strong"); err == nil || !strings.Contains(stderr, "config.json: no such file") {
+		t.Errorf("no file: stderr %q, err %v", stderr, err)
+	}
+	writeProfiles(t, home, fmt.Sprintf(`{"profiles": {
+		"strong": {"base_url": %q, "model": "big", "api_key": "test-key", "context_tokens": 5000},
+		"no-model": {"base_url": %q, "api_key": "test-key"},
+		"no-url": {"model": "big", "api_key": "test-key"},
+		"negative": {"model": "big", "context_tokens": -1}}}`, m.URL, m.URL))
+	for _, c := range []struct{ profile, override, model string }{{"strong", "", "big"}, {"no-model", "other", "other"}} {
+		stderr, err := run("-profile", c.profile, "-model", c.override)
+		if err != nil || !strings.Contains(m.last(), `"model":"`+c.model+`"`) {
+			t.Errorf("%v: stderr %q, err %v", c, stderr, err)
+		}
+	}
+	for profile, want := range map[string]string{"no-model": "no model", "no-url": "no base_url", "negative": "positive number", "nope": "only: negative, no-model, no-url, strong", "": "has no profile"} {
+		if stderr, err := run("-profile", profile); err == nil || !strings.Contains(stderr, want) {
+			t.Errorf("profile %q: stderr %q, err %v; want %q", profile, stderr, err, want)
+		}
+	}
+	writeProfiles(t, home, `{"profiles": {"strong": {"baseurl": "http://x", "model": "big", "api_key": "secret-key"}}}`)
+	if stderr, err := run("-profile", "strong"); err == nil || !strings.Contains(stderr, "baseurl") || strings.Contains(stderr, "secret-key") {
+		t.Errorf("misspelled field: stderr %q, err %v", stderr, err)
+	}
+	if m.count() != 2 {
+		t.Errorf("%d requests, want 2", m.count())
+	}
+}
+
+func TestSandboxHidesProfiles(t *testing.T) {
+	t.Parallel()
+	if out, err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
+		t.Skipf("bubblewrap does not work here: %v %s", err, out)
+	}
+	home, err := os.MkdirTemp(".", "sandbox-test-") // not under /tmp, which the sandbox replaces
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	home, _ = filepath.Abs(home)
+	peek := use("bash", map[string]any{"command": "cat ~/.agenth/config.json; echo x > ~/.agenth/config.json; echo went-on"})
+	m := newModel(t, peek, say("ok"),
+		use("bash", map[string]any{"command": "rm link"}), use("bash", map[string]any{"command": "cat ../keys.json; echo tried"}), say("ok"))
+	config := fmt.Sprintf(`{"profiles": {"p": {"base_url": %q, "model": "m", "api_key": "test-key"}}}`, m.URL)
+	writeProfiles(t, home, config)
+	work := filepath.Join(home, "work")
+	_ = os.Mkdir(work, 0o755)
+	run := func(dir string) (string, error) {
+		cmd := agenth(m, "-profile", "p", "-p", "x", "-C", dir)
+		cmd.Env = append(cmd.Env, "HOME="+home)
+		_, stderr, err := output(cmd)
+		return stderr, err
+	}
+	if stderr, err := run(work); err != nil || strings.Contains(m.last(), "test-key") || !strings.Contains(m.last(), "went-on") {
+		t.Errorf("stderr %q, err %v: %s", stderr, err, m.last())
+	}
+	if stderr, err := run(home); err == nil || !strings.Contains(stderr, "contains your API keys") || m.count() != 2 {
+		t.Errorf("home as the working directory: stderr %q, err %v", stderr, err)
+	}
+	// A command must not reach the keys by removing a link that leads to them.
+	real, link := filepath.Join(home, "keys.json"), filepath.Join(work, "link")
+	_ = os.Rename(filepath.Join(home, ".agenth", "config.json"), real)
+	_ = os.Symlink(real, link)
+	_ = os.Symlink(link, filepath.Join(home, ".agenth", "config.json"))
+	if stderr, err := run(work); err != nil || strings.Contains(m.last(), "test-key") || !strings.Contains(m.last(), "tried") {
+		t.Errorf("linked: stderr %q, err %v: %s", stderr, err, m.last())
+	}
+	if _, err := os.Lstat(link); err == nil {
+		t.Error("the link was not removed, so nothing was tested")
+	}
+	if got, _ := os.ReadFile(real); string(got) != config {
+		t.Errorf("a command changed the profiles: %s", got)
 	}
 }

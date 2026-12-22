@@ -30,6 +30,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 	return []Tool{
 		{
 			Name:        "bash",
+			Title:       "bash",
 			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept.",
 			Schema: object([]string{"command"}, map[string]any{
 				"command":         prop("string", "The command to run"),
@@ -40,6 +41,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 		},
 		{
 			Name:        "read_file",
+			Title:       "read_file",
 			Description: "Read a text file in the working directory. Only the first 30000 bytes are returned; use bash for other ranges.",
 			Schema:      object([]string{"path"}, map[string]any{"path": prop("string", "File path")}),
 			Kind:        acp.ToolKindRead,
@@ -47,6 +49,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 		},
 		{
 			Name:        "write_file",
+			Title:       "write_file",
 			Description: "Create or overwrite a file in the working directory. Creates parent directories. To change part of a file, use edit_file.",
 			Schema: object([]string{"path", "content"}, map[string]any{
 				"path": prop("string", "File path"), "content": prop("string", "The whole new file content"),
@@ -56,6 +59,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 		},
 		{
 			Name:        "edit_file",
+			Title:       "edit_file",
 			Description: "Replace one piece of text in a file in the working directory. The old text must occur exactly once, so include enough around it.",
 			Schema: object([]string{"path", "old", "new"}, map[string]any{
 				"path": prop("string", "File path"), "old": prop("string", "The exact text to replace"), "new": prop("string", "The text to put in its place"),
@@ -117,8 +121,20 @@ func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	return readText(root, relative(dir, args.Path))
 }
 
+// checkRegular refuses pipes and devices, which could block forever when opened.
+func checkRegular(root *os.Root, path string) error {
+	info, err := root.Stat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
+	}
+	return err
+}
+
 // readText returns up to maxOutput bytes of a file.
 func readText(root *os.Root, path string) (string, error) {
+	if err := checkRegular(root, path); err != nil {
+		return "", err
+	}
 	f, err := root.Open(path)
 	if err != nil {
 		return "", err
@@ -146,6 +162,9 @@ func writeFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("content is required")
 	}
 	path := relative(dir, args.Path)
+	if err := checkRegular(root, path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
 	// read_file and bash cut their output at maxOutput, so the model has not seen
 	// such a file whole and would delete the rest.
 	if info, err := root.Stat(path); err == nil && info.Size() > maxOutput {
@@ -173,6 +192,9 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", errors.New("old and new are required, and old cannot be empty")
 	}
 	path := relative(dir, args.Path)
+	if err := checkRegular(root, path); err != nil {
+		return "", err
+	}
 	data, err := root.ReadFile(path)
 	if err != nil {
 		return "", err

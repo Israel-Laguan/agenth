@@ -20,6 +20,8 @@ import (
 
 const mcpConnectTimeout = 30 * time.Second
 
+var mcpCallTimeout = 5 * time.Minute // changed in tests
+
 // LoadMCPConfig reads the usual {"mcpServers": {"name": {...}}} JSON file.
 func LoadMCPConfig(path string) ([]acp.McpServer, error) {
 	data, err := os.ReadFile(path)
@@ -87,7 +89,7 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 
 	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
-	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: Version}, nil)
 	conn, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return fmt.Errorf("MCP server %q: %w %s", name, err, strings.TrimSpace(stderr.String()))
@@ -99,6 +101,7 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 		}
 		tool := Tool{
 			Name:        toolName(name, t.Name),
+			Title:       name + "__" + t.Name,
 			Description: t.Description,
 			Schema:      t.InputSchema,
 			Kind:        acp.ToolKindOther,
@@ -123,8 +126,13 @@ func toolName(server, tool string) string {
 }
 
 func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args json.RawMessage) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
+	defer cancel()
 	res, err := conn.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			err = fmt.Errorf("no answer after %s", mcpCallTimeout)
+		}
 		return "", err
 	}
 	var out tailBuffer

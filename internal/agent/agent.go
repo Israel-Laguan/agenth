@@ -4,9 +4,11 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,11 @@ const (
 	maxTurns = 100
 	maxSame  = 3 // identical turns in a row before the run counts as stuck
 
+	// Turns in a row in which every tool call failed. A successful call, such
+	// as an edit between two failing test runs, starts the count again.
+	failuresToNudge = 5
+	failuresToStop  = 10
+
 	// bytesPerToken is low on purpose: English and code average nearer 4.
 	bytesPerToken = 3
 	trimmedResult = "[old result removed to save space; run the tool again if needed]"
@@ -28,24 +35,44 @@ var (
 	ErrMaxTurns = fmt.Errorf("stopped after %d turns", maxTurns)
 	// ErrStuck means the model kept making the same calls and getting the same results.
 	ErrStuck = fmt.Errorf("stopped: the same tool calls gave the same results %d times in a row", maxSame)
+	// ErrFailing means the model kept making calls that failed.
+	ErrFailing = fmt.Errorf("stopped: every tool call failed for %d turns in a row", failuresToStop)
+	// ErrNoAnswer means the model stopped without saying anything, even when asked again.
+	ErrNoAnswer = errors.New("the model gave an empty answer")
+	// ErrCommandFailed means the model finished although its last command failed.
+	ErrCommandFailed = errors.New("the last command failed, so the work is not verified")
+	// ErrNoChange means the model finished without changing a file, with Options.RequireChange.
+	ErrNoChange = errors.New("no file was changed")
 	// ErrMaxTokens means the model's reply was cut at its output token limit.
 	ErrMaxTokens = errors.New("model reply was cut at its token limit")
 )
 
+// Version is set by the release build.
+var Version = "dev"
+
 const systemPrompt = `You are an autonomous agent working in the directory %s.
 Complete the user's task with the tools you have, and check your work.
-Nobody can answer questions while you work, so make reasonable choices yourself.
-When you are done, reply with a short summary of the result.`
+%sWhen you are done, reply with a short summary of the result.`
+
+const unattended = "Nobody can answer questions while you work, so make reasonable choices yourself.\n"
 
 const commandFailed = `Your last command failed, so the work is not verified. ` +
 	`Fix the problem and check again. If the failure is expected or cannot be fixed, say why. ` +
 	`Then reply with the full summary of the result.`
+
+const emptyAnswer = `Your reply was empty. Continue the task, or if it is done, reply with a short summary of the result.`
+
+const nothingChanged = `No file in the working directory has changed, but this task needs a change. ` +
+	`Make it now, or say why it cannot be made. Then reply with the full summary of the result.`
+
+const keepsFailing = "\n\n[Every tool call has failed for several turns. Stop and find the cause, then try a different approach.]"
 
 var errNotAllowed = errors.New("permission denied")
 
 // Tool is one function the model can call.
 type Tool struct {
 	Name        string
+	Title       string // the name to show, with an MCP tool's own spelling
 	Description string
 	Schema      any
 	Kind        acp.ToolKind
@@ -62,13 +89,17 @@ type Observer struct {
 
 // Session is one conversation in one directory. It is not safe for concurrent runs.
 type Session struct {
-	Turns, Tokens int
+	Turns, Tokens             int
+	InputTokens, OutputTokens int
 
 	llm        LLM
+	root       *os.Root
 	tools      []Tool
 	messages   []message
 	bashFailed bool // the last command that ran failed
 	closers    []func() error
+
+	requireChange bool
 }
 
 // Options sets up a session.
@@ -77,6 +108,9 @@ type Options struct {
 	Servers []acp.McpServer
 	Sandbox bool // run bash in bubblewrap
 	Net     bool // give the sandbox network access
+
+	Attended      bool // a parent drives the session and may offer a way to ask questions
+	RequireChange bool // a run that changes no file in Dir fails with ErrNoChange
 }
 
 // NewSession opens the directory and connects the MCP servers. The caller must Close it.
@@ -94,7 +128,11 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	system := fmt.Sprintf(systemPrompt, dir)
+	alone := unattended
+	if opts.Attended {
+		alone = ""
+	}
+	system := fmt.Sprintf(systemPrompt, dir, alone)
 	switch text, err := readText(root, "AGENTS.md"); {
 	case err == nil:
 		system += "\n\nInstructions from the project's AGENTS.md:\n\n" + text
@@ -111,9 +149,12 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 	}
 	s := &Session{
 		llm:      llm,
+		root:     root,
 		tools:    builtinTools(root, dir, box),
 		messages: []message{{Role: "system", Content: &system}},
 		closers:  []func() error{root.Close},
+
+		requireChange: opts.RequireChange,
 	}
 	if box != nil {
 		s.closers = append(s.closers, box.close)
@@ -137,12 +178,18 @@ func (s *Session) Close() error {
 }
 
 // Run works on prompt until the model stops calling tools, and returns its last reply.
+// The reply can come with an error that says why the work does not count as done.
 func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string, error) {
 	s.messages = append(s.messages, message{Role: "user", Content: &prompt})
 	var last string // the previous turn's calls and results
 	same := 1
-	reminded := false
+	failures := 0
+	reminded := map[error]bool{}
 	s.bashFailed = false
+	before := ""
+	if s.requireChange {
+		before = fingerprint(s.root)
+	}
 	for range maxTurns {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -154,11 +201,16 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		}
 		s.Turns++
 		s.Tokens += out.Usage.TotalTokens
-		reply := out.Choices[0].Message
+		s.InputTokens += out.Usage.PromptTokens
+		s.OutputTokens += out.Usage.CompletionTokens
+		reply := out.Choices[0].Message.message
 		reply.Role = "assistant"
 		text := ""
 		if reply.Content != nil {
 			text = *reply.Content
+		}
+		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
+			text = out.Choices[0].Message.ReasoningContent // where some models put their answer
 		}
 		if text != "" && obs.Text != nil {
 			obs.Text(text)
@@ -169,20 +221,31 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			if out.Choices[0].FinishReason == "length" {
 				return text, ErrMaxTokens
 			}
-			if s.bashFailed && !reminded {
-				reminded = true
-				reminder := commandFailed
-				s.messages = append(s.messages, message{Role: "user", Content: &reminder})
-				continue
+			var reminder string
+			var problem error
+			switch {
+			case strings.TrimSpace(text) == "":
+				reminder, problem = emptyAnswer, ErrNoAnswer
+			case s.bashFailed:
+				reminder, problem = commandFailed, ErrCommandFailed
+			case s.requireChange && fingerprint(s.root) == before:
+				reminder, problem = nothingChanged, ErrNoChange
 			}
-			return text, nil
+			if problem == nil || reminded[problem] {
+				return text, problem
+			}
+			reminded[problem] = true
+			s.messages = append(s.messages, message{Role: "user", Content: &reminder})
+			continue
 		}
 		s.messages = append(s.messages, reply)
 		// Every call gets a result, even after a cancel: the API rejects a
 		// history with unanswered calls, and the session may go on.
 		var turn strings.Builder
+		allFailed := true
 		for i, call := range reply.ToolCalls {
-			result := s.call(ctx, call, obs)
+			result, failed := s.call(ctx, call, obs)
+			allFailed = allFailed && failed
 			if !json.Valid([]byte(call.Function.Arguments)) {
 				reply.ToolCalls[i].Function.Arguments = "{}" // some APIs reject bad JSON in history
 			}
@@ -194,8 +257,42 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		} else if same++; same == maxSame {
 			return "", ErrStuck
 		}
+		if !allFailed {
+			failures = 0
+			continue
+		}
+		switch failures++; failures {
+		case failuresToNudge:
+			// Part of the result, as some APIs reject a user message after a tool's.
+			nudged := *s.messages[len(s.messages)-1].Content + keepsFailing
+			s.messages[len(s.messages)-1].Content = &nudged
+		case failuresToStop:
+			return "", ErrFailing
+		}
 	}
 	return "", ErrMaxTurns
+}
+
+// fingerprint changes when any file under root does, whichever tool did it.
+// It skips .git, which even "git status" writes to.
+func fingerprint(root *os.Root) string {
+	h := sha256.New()
+	_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable, so it looks the same each time
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			fmt.Fprintf(h, "%q %v %d %d\n", path, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		}
+		return nil
+	})
+	return string(h.Sum(nil))
 }
 
 // trim replaces the oldest tool results when the history outgrows the limit.
@@ -235,13 +332,13 @@ func jsonSize(v any) int {
 	return len(data)
 }
 
-func (s *Session) call(ctx context.Context, call toolCall, obs Observer) string {
+func (s *Session) call(ctx context.Context, call toolCall, obs Observer) (result string, failed bool) {
 	args := json.RawMessage(call.Function.Arguments)
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
 	if !json.Valid(args) {
-		return "error: arguments are not valid JSON"
+		return "error: arguments are not valid JSON", true
 	}
 	for _, t := range s.tools {
 		if t.Name != call.Function.Name {
@@ -260,9 +357,9 @@ func (s *Session) call(ctx context.Context, call toolCall, obs Observer) string 
 		if obs.ToolEnd != nil {
 			obs.ToolEnd(call.ID, out, err != nil)
 		}
-		return out
+		return out, err != nil
 	}
-	return "error: unknown tool " + call.Function.Name
+	return "error: unknown tool " + call.Function.Name, true
 }
 
 func runTool(ctx context.Context, id string, t Tool, args json.RawMessage, obs Observer) (string, error) {

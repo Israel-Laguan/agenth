@@ -1,11 +1,53 @@
 # agenth
 
-A minimal agent in Go with MCP and ACP support. There is no terminal UI: you
-give it a task when it starts, or a parent process gives it orders over ACP.
+A minimal coding agent in Go: one static binary, any OpenAI-compatible model,
+MCP tools, and no terminal UI. It has two uses:
+
+- **On its own:** give it one task, and it prints the result and exits.
+- **Under a parent process, over ACP:** its main purpose is to be an agent that
+  [agentd](https://github.com/Israel-Laguan/agentd) runs its tasks on.
+
+## Status
+
+Version 0.1.0 is the first one meant for agentd. agentd needs no code change to
+run it: a binary, a profile and an adapter file are enough.
+
+| Part | State |
+| --- | --- |
+| Tasks, permission prompts, agentd's tools, token usage | Work in agentd's jail |
+| Profiles, one per kind of work | Work |
+| Release binaries | Published for each version tag |
+| A model on your own machine, through agentd | Works with a fake model server, not yet tried with a real one |
+| agentd downloads agenth by itself | Not built, needs work in agentd |
+| A different profile per agentd project | Not built, needs work in agentd |
+
+On 2026-12-22, agentd's own evaluation tasks passed in 8 of 9 runs with
+`z-ai/glm-5.3:free` and 3 of 3 with `nvidia/nemotron-3-ultra-550b-a55b:free`.
+Small models (Codestral, Ministral) passed none of 3, partly because of rate
+limits. That is a smoke test, not a benchmark. What comes next is in the [backlog](backlog/README.md).
+
+## Install
+
+Download a binary for Linux (amd64, arm64) or macOS (arm64) from the
+[releases](https://github.com/Israel-Laguan/agenth/releases). For example, on
+Linux amd64:
 
 ```sh
-go install ./cmd/agenth
+url=https://github.com/Israel-Laguan/agenth/releases/latest/download
+curl -fLO $url/agenth-linux-amd64 -O $url/checksums.txt
+sha256sum -c --ignore-missing checksums.txt &&
+  install -D agenth-linux-amd64 ~/.local/bin/agenth
+```
 
+Or build it from a clone with `go install ./cmd/agenth`. `agenth -version` shows
+which one you have. On its own it also needs `bash` and, on Linux,
+[bubblewrap](https://github.com/containers/bubblewrap).
+
+It runs on Linux. It also compiles for macOS, but is not tested there.
+
+## Use it on its own
+
+```sh
 export AGENTH_MODEL=your-model
 export AGENTH_API_KEY=your-key                    # if the API needs one
 export AGENTH_BASE_URL=http://localhost:11434/v1  # default: https://api.openai.com/v1
@@ -18,20 +60,100 @@ agenth                                  # no task: serve ACP on stdin/stdout
 The result goes to stdout. Status and errors go to stderr, and a failure exits
 with code 1. `agenth -h` lists the options.
 
+### Profiles
+
+To switch between models, put them in `~/.agenth/config.json` (`chmod 600` it, as
+it holds keys) and pick one with `agenth -profile strong -p "..."`:
+
+```json
+{
+  "profiles": {
+    "local":  { "base_url": "http://localhost:11434/v1", "model": "your-model", "context_tokens": 30000 },
+    "strong": { "base_url": "https://api.example.com/v1", "model": "big-model", "api_key": "your-key" }
+  }
+}
+```
+
+A profile with a key needs a `base_url`. `-model` overrides the profile's model. The model settings in the environment
+are ignored with `-profile`, so a key never goes to another profile's URL.
+
+## Use it from agentd
+
+1. Put `agenth` on the `PATH` agentd runs with, or set the agent's `executable`.
+2. Add a profile to `~/.agenth/config.json`, as above.
+3. Describe it to agentd in one adapter file per profile. For `strong`:
+
+   ```yaml
+   # ~/.agentd/adapters/agenth-strong.yaml
+   command: agenth
+   args: [-profile, "{{login}}", -model, "{{model}}"]
+   egress: ["api.example.com:443"]   # the host in the profile's base_url
+   login: { file: .agenth/config.json, under: profiles, entries: [strong] }
+   tools: { content_fields: [new] }  # lets agentd's hooks see the text of an edit
+   ```
+
+4. Route work to it, and restart agentd:
+
+   ```yaml
+   # agentd's config.yaml
+   agents:
+     coder: { kind: acp, preset: agenth-strong, model: big-model }
+   stages:
+     exec.turn: { default: coder }
+   ```
+
+agentd copies only that profile into each run. The model's commands can still
+read that one key, so use a key with a spending limit.
+
+Check a new model with agentd's own tasks, from its repository:
+
+```sh
+AGENTD_LIVE_MODEL_AGENTH_STRONG=big-model make eval-agents AGENT=agenth-strong RUNS=1
+```
+
+**A model on this machine** needs a different adapter, because `localhost` in
+agentd's jail is not your machine. agentd forwards one port, and no profile is
+used:
+
+```yaml
+# ~/.agentd/adapters/agenth-local.yaml
+command: agenth
+model: { endpoint: "127.0.0.1:11434" }
+env:
+  AGENTH_BASE_URL: "{{model_url}}/v1"
+  AGENTH_MODEL: "{{model}}"
+  AGENTH_CONTEXT_TOKENS: "30000"
+tools: { content_fields: [new] }
+```
+
+agentd picks an agent by stage and by whether the task changes files, so all its
+projects share these routes. The other fields are in agentd's
+[adapter guide](https://github.com/Israel-Laguan/agentd/blob/main/docs/acp-adapters.md).
+
+## How it behaves
+
 - **Model:** any API with an OpenAI-compatible `/chat/completions` endpoint and
   tool calling.
 - **Tools:** `bash`, `read_file`, `write_file`, `edit_file`, plus those of the MCP servers.
 - **MCP:** stdio and streamable HTTP servers, from `-mcp file.json` (the usual
   `{"mcpServers": {...}}` format) or from the ACP parent in `session/new`.
 - **ACP:** the parent sends prompts, gets the text and tool calls as updates,
-  and can cancel. It is asked before every tool except `read_file`.
-
-- **Limits:** a run stops after 100 turns, or when the same calls give the same
-  results 3 times in a row. Old tool results are dropped once the history passes
-  about `AGENTH_CONTEXT_TOKENS` (default 100000); set it below your model's
-  context size.
+  and can cancel. It is asked before every tool except `read_file`. Each prompt
+  reports its token usage, if the model API does.
+- **Limits:** a run stops after 100 turns, when the same calls give the same
+  results 3 times in a row, or when every tool call fails for 10 turns in a row
+  (the model is warned after 5). An MCP call may take 5 minutes.
+- **Context:** old tool results are dropped once the history passes about
+  `context_tokens` in the profile, or `AGENTH_CONTEXT_TOKENS` (default 100000).
+  Set it below your model's context size.
 - **Failed commands:** if the last command failed when the model says it is done,
-  it is sent back once to fix that or explain it.
+  it is sent back once to fix that or explain it. If the last command still
+  failed after that, the reply is printed but the exit code is 1.
+- **Nothing done:** an empty answer is a failure. With `-require-change`, so is a
+  run after which no file in the working directory has changed (`.git` does not
+  count, but files that commands generate do).
+- **Rate limits:** a 429 is retried for about a minute, or as `Retry-After` says.
+  If that is over 5 minutes, the run fails at once.
 - **Project instructions:** `AGENTS.md` in the working directory is added to the
   system prompt.
 - **Environment:** commands see only basic variables such as `PATH` and `HOME`,
@@ -50,18 +172,30 @@ With `-p` and `-f` nobody approves commands, so `bash` runs in a
   command could then also send out files it can read.
 - If the sandbox cannot run, agenth stops. `-no-sandbox` runs commands with your
   user's full rights, for example inside a container or on macOS.
+- It cannot read `~/.agenth/config.json`, where your API keys are. If that file is
+  inside the working directory, agenth stops.
 
 The sandbox does not cover:
 
-- ACP sessions, where the parent approves each call.
+- ACP sessions, where the parent approves each call. agentd also runs agenth in
+  its own jail.
 - MCP servers.
+- `read_file` in ACP sessions and with `-no-sandbox`: it can read your profiles
+  if they are inside the working directory.
 - Secrets in files `bash` can read, such as `~/.aws`: what it prints goes to the
   model. Without the sandbox, a command can also find hidden variables.
 - Files changed in the working directory, such as build scripts or `.git/hooks`,
   when you run them yourself later.
 - Local services that listen on a socket file outside `/run` and `/tmp`.
 
-Runs on Linux. It also compiles for macOS, but is not tested there.
+## Releasing
+
+Push a version tag. The release workflow runs the tests, then publishes the
+binaries with their checksums. A tag such as `v0.2.0-rc1` becomes a pre-release.
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
 
 ## History
 

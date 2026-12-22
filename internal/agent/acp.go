@@ -63,7 +63,7 @@ func (s *acpSession) close() {
 func (a *acpAgent) Initialize(context.Context, acp.InitializeRequest) (acp.InitializeResponse, error) {
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
-		AgentInfo:       &acp.Implementation{Name: "agenth", Version: "0.1.0"},
+		AgentInfo:       &acp.Implementation{Name: "agenth", Version: Version},
 		AuthMethods:     []acp.AuthMethod{},
 		AgentCapabilities: acp.AgentCapabilities{
 			McpCapabilities:     acp.McpCapabilities{Http: true},
@@ -74,7 +74,7 @@ func (a *acpAgent) Initialize(context.Context, acp.InitializeRequest) (acp.Initi
 
 func (a *acpAgent) NewSession(ctx context.Context, p acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	servers := append(append([]acp.McpServer{}, a.servers...), p.McpServers...)
-	inner, err := NewSession(ctx, a.llm, Options{Dir: p.Cwd, Servers: servers})
+	inner, err := NewSession(ctx, a.llm, Options{Dir: p.Cwd, Servers: servers, Attended: true})
 	if err != nil {
 		return acp.NewSessionResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
 	}
@@ -115,20 +115,26 @@ func (a *acpAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptR
 	s.cancel = cancel
 	s.mu.Unlock()
 
+	in, out, total := s.InputTokens, s.OutputTokens, s.Tokens
 	_, err = s.Run(ctx, prompt, a.observer(ctx, p.SessionId, s))
+	var usage *acp.Usage // none when the model API reports none, as 0 would read as free
+	if s.Tokens > total {
+		usage = &acp.Usage{InputTokens: s.InputTokens - in, OutputTokens: s.OutputTokens - out, TotalTokens: s.Tokens - total}
+	}
 	switch {
-	case err == nil:
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+	case err == nil, errors.Is(err, ErrCommandFailed):
+		// The parent has the reply and saw the command fail, so it can judge.
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
 	case ctx.Err() != nil:
-		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
-	case errors.Is(err, ErrStuck):
+		return acp.PromptResponse{StopReason: acp.StopReasonCancelled, Usage: usage}, nil
+	case errors.Is(err, ErrStuck), errors.Is(err, ErrFailing):
 		// ACP has no stop reason for this, so the text says why.
 		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: p.SessionId, Update: acp.UpdateAgentMessageText(err.Error())})
-		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests}, nil
+		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
 	case errors.Is(err, ErrMaxTurns):
-		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests}, nil
+		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
 	case errors.Is(err, ErrMaxTokens):
-		return acp.PromptResponse{StopReason: acp.StopReasonMaxTokens}, nil
+		return acp.PromptResponse{StopReason: acp.StopReasonMaxTokens, Usage: usage}, nil
 	}
 	return acp.PromptResponse{}, acp.NewInternalError(map[string]any{"error": err.Error()})
 }
@@ -162,7 +168,7 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 	return Observer{
 		Text: func(text string) { send(acp.UpdateAgentMessageText(text)) },
 		ToolStart: func(callID string, t Tool, args json.RawMessage) {
-			send(acp.StartToolCall(acp.ToolCallId(callID), t.Name,
+			send(acp.StartToolCall(acp.ToolCallId(callID), t.Title,
 				acp.WithStartKind(t.Kind), acp.WithStartStatus(acp.ToolCallStatusPending), acp.WithStartRawInput(args)))
 		},
 		ToolEnd: func(callID, output string, failed bool) {
@@ -179,10 +185,10 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 			}
 			resp, err := a.conn.RequestPermission(ctx, acp.RequestPermissionRequest{
 				SessionId: id,
-				ToolCall:  acp.ToolCallUpdate{ToolCallId: acp.ToolCallId(callID), Title: &t.Name, Kind: &t.Kind, RawInput: args},
+				ToolCall:  acp.ToolCallUpdate{ToolCallId: acp.ToolCallId(callID), Title: &t.Title, Kind: &t.Kind, RawInput: args},
 				Options: []acp.PermissionOption{
 					{OptionId: "once", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce},
-					{OptionId: "always", Name: "Always allow " + t.Name, Kind: acp.PermissionOptionKindAllowAlways},
+					{OptionId: "always", Name: "Always allow " + t.Title, Kind: acp.PermissionOptionKindAllowAlways},
 					{OptionId: "reject", Name: "Reject", Kind: acp.PermissionOptionKindRejectOnce},
 				},
 			})
