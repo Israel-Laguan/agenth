@@ -61,7 +61,7 @@ The sandbox does not cover:
   when you run them yourself later.
 - Local services that listen on a socket file outside `/run` and `/tmp`.
 
-Runs on Linux and macOS.
+Runs on Linux. It also compiles for macOS, but is not tested there.
 
 ## History
 
