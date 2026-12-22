@@ -1,0 +1,157 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	acp "github.com/coder/acp-go-sdk"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const mcpConnectTimeout = 30 * time.Second
+
+// LoadMCPConfig reads the usual {"mcpServers": {"name": {...}}} JSON file.
+func LoadMCPConfig(path string) ([]acp.McpServer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		Servers map[string]struct {
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	var out []acp.McpServer
+	for _, name := range slices.Sorted(maps.Keys(cfg.Servers)) {
+		c := cfg.Servers[name]
+		switch {
+		case c.Command != "" && c.URL == "":
+			s := &acp.McpServerStdio{Name: name, Command: c.Command, Args: c.Args}
+			for k, v := range c.Env {
+				s.Env = append(s.Env, acp.EnvVariable{Name: k, Value: v})
+			}
+			out = append(out, acp.McpServer{Stdio: s})
+		case c.URL != "" && c.Command == "":
+			s := &acp.McpServerHttpInline{Name: name, Url: c.URL}
+			for k, v := range c.Headers {
+				s.Headers = append(s.Headers, acp.HttpHeader{Name: k, Value: v})
+			}
+			out = append(out, acp.McpServer{Http: s})
+		default:
+			return nil, fmt.Errorf("%s: server %q needs either command or url", path, name)
+		}
+	}
+	return out, nil
+}
+
+// addMCP connects one server and adds its tools to the session.
+func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) error {
+	var name string
+	var transport mcp.Transport
+	var stderr tailBuffer
+	switch {
+	case server.Stdio != nil:
+		name = server.Stdio.Name
+		cmd := exec.Command(server.Stdio.Command, server.Stdio.Args...)
+		cmd.Dir = dir
+		cmd.Env = childEnv()
+		for _, e := range server.Stdio.Env {
+			cmd.Env = append(cmd.Env, e.Name+"="+e.Value)
+		}
+		cmd.Stderr = &stderr
+		transport = &mcp.CommandTransport{Command: cmd}
+	case server.Http != nil:
+		name = server.Http.Name
+		client := &http.Client{Transport: headerTransport(server.Http.Headers)}
+		transport = &mcp.StreamableClientTransport{Endpoint: server.Http.Url, HTTPClient: client}
+	default:
+		return errors.New("unsupported MCP transport: use stdio or http")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+	defer cancel()
+	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: "0.1.0"}, nil)
+	conn, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		return fmt.Errorf("MCP server %q: %w %s", name, err, strings.TrimSpace(stderr.String()))
+	}
+	s.closers = append(s.closers, conn.Close)
+	for t, err := range conn.Tools(ctx, nil) {
+		if err != nil {
+			return fmt.Errorf("MCP server %q: list tools: %w", name, err)
+		}
+		tool := Tool{
+			Name:        toolName(name, t.Name),
+			Description: t.Description,
+			Schema:      t.InputSchema,
+			Kind:        acp.ToolKindOther,
+			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+				return callMCP(ctx, conn, t.Name, args)
+			},
+		}
+		if slices.ContainsFunc(s.tools, func(have Tool) bool { return have.Name == tool.Name }) {
+			return fmt.Errorf("MCP server %q: duplicate tool name %q", name, tool.Name)
+		}
+		s.tools = append(s.tools, tool)
+	}
+	return nil
+}
+
+var notToolName = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+
+// toolName fits server and tool into the names model APIs accept.
+func toolName(server, tool string) string {
+	name := notToolName.ReplaceAllString(server+"__"+tool, "_")
+	return name[:min(len(name), 64)]
+}
+
+func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args json.RawMessage) (string, error) {
+	res, err := conn.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		return "", err
+	}
+	var out tailBuffer
+	for _, c := range res.Content {
+		if text, ok := c.(*mcp.TextContent); ok {
+			fmt.Fprintln(&out, text.Text)
+		} else {
+			fmt.Fprintf(&out, "[%T not shown]\n", c)
+		}
+	}
+	if len(res.Content) == 0 && res.StructuredContent != nil {
+		if err := json.NewEncoder(&out).Encode(res.StructuredContent); err != nil {
+			return "", err
+		}
+	}
+	if res.IsError {
+		return out.String(), errors.New("the tool reported a failure")
+	}
+	return out.String(), nil
+}
+
+type headerTransport []acp.HttpHeader
+
+func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	for _, kv := range h {
+		req.Header.Set(kv.Name, kv.Value)
+	}
+	return http.DefaultTransport.RoundTrip(req)
+}
