@@ -73,7 +73,7 @@ func newModel(t *testing.T, replies ...string) *fakeModel {
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"choices":[{"message":%s}],"usage":{"total_tokens":5}}`, reply)
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":%s}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`, reply)
 	}))
 	t.Cleanup(m.Close)
 	return m
@@ -126,7 +126,7 @@ func TestPromptRunsToolsAndPrintsOnlyTheReply(t *testing.T) {
 	if want := "agenth: working (model fake)\nagenth: done (6 turns, 30 tokens)\n"; stderr != want {
 		t.Errorf("stderr %q, want %q", stderr, want)
 	}
-	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed"} {
+	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed", "Nobody can answer questions"} {
 		if !strings.Contains(m.last(), want) {
 			t.Errorf("tool results lack %q: %s", want, m.last())
 		}
@@ -189,6 +189,9 @@ func TestStartupErrors(t *testing.T) {
 	}
 	if stdout, _, err := output(agenth(m, "-h")); err != nil || stdout != usage {
 		t.Errorf("-h printed %q, err %v", stdout, err)
+	}
+	if stdout, _, err := output(agenth(m, "-version")); err != nil || stdout != "agenth dev\n" {
+		t.Errorf("-version printed %q, err %v", stdout, err)
 	}
 }
 
@@ -273,6 +276,9 @@ func TestACPSession(t *testing.T) {
 		if err != nil || r.StopReason != acp.StopReasonEndTurn {
 			t.Fatalf("prompt: %v, %v", r.StopReason, err)
 		}
+		if u := r.Usage; u == nil || u.InputTokens != 6 || u.OutputTokens != 4 || u.TotalTokens != 10 {
+			t.Errorf("usage of this prompt's two turns: %+v", u)
+		}
 	}
 	prompt("order one")
 	if _, err := os.Stat(filepath.Join(dir, "denied")); err == nil {
@@ -292,7 +298,10 @@ func TestACPSession(t *testing.T) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.asked) != 2 || !strings.Contains(p.asked[0], "touch denied") || p.text != "firstsecond" {
+	if strings.Contains(m.last(), "Nobody can answer") {
+		t.Error("the model was told that nobody can answer, but the parent may")
+	}
+	if len(p.asked) != 2 || !strings.Contains(p.asked[0], "touch denied") || !strings.HasPrefix(p.asked[1], "echo__echo.it ") || p.text != "firstsecond" {
 		t.Errorf("asked %q, text %q", p.asked, p.text)
 	}
 	if _, err := conn.CloseSession(ctx, acp.CloseSessionRequest{SessionId: s.SessionId}); err != nil {
@@ -662,5 +671,83 @@ func TestRepeatedFailuresStop(t *testing.T) {
 		use("bash", map[string]any{"command": "true"}), say("ok"))
 	if err != nil || strings.Contains(m.last(), "try a different approach") {
 		t.Errorf("test and fix: stderr %q, err %v", stderr, err)
+	}
+}
+
+func writeProfiles(t *testing.T, home, config string) {
+	t.Helper()
+	_ = os.MkdirAll(filepath.Join(home, ".agenth"), 0o700)
+	if err := os.WriteFile(filepath.Join(home, ".agenth", "config.json"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProfiles(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	m := newModel(t, say("ok"), say("ok"))
+	run := func(args ...string) (string, error) {
+		cmd := agenth(m, append(args, "-no-sandbox", "-p", "x", "-C", t.TempDir())...)
+		// The profile's key must not go to a URL from the environment, nor the reverse.
+		cmd.Env = append(cmd.Env, "HOME="+home, "AGENTH_BASE_URL=http://127.0.0.1:1", "AGENTH_API_KEY=env-key", "AGENTH_MODEL=env-model", "AGENTH_CONTEXT_TOKENS=bad")
+		_, stderr, err := output(cmd)
+		return stderr, err
+	}
+	if stderr, err := run("-profile", "strong"); err == nil || !strings.Contains(stderr, "config.json: no such file") {
+		t.Errorf("no file: stderr %q, err %v", stderr, err)
+	}
+	writeProfiles(t, home, fmt.Sprintf(`{"profiles": {
+		"strong": {"base_url": %q, "model": "big", "api_key": "test-key", "context_tokens": 5000},
+		"no-model": {"base_url": %q, "api_key": "test-key"},
+		"negative": {"model": "big", "context_tokens": -1}}}`, m.URL, m.URL))
+	for _, c := range []struct{ profile, override, model string }{{"strong", "", "big"}, {"no-model", "other", "other"}} {
+		stderr, err := run("-profile", c.profile, "-model", c.override)
+		if err != nil || !strings.Contains(m.last(), `"model":"`+c.model+`"`) {
+			t.Errorf("%v: stderr %q, err %v", c, stderr, err)
+		}
+	}
+	for profile, want := range map[string]string{"no-model": "no model", "negative": "positive number", "nope": "only: negative, no-model, strong", "": "has no profile"} {
+		if stderr, err := run("-profile", profile); err == nil || !strings.Contains(stderr, want) {
+			t.Errorf("profile %q: stderr %q, err %v; want %q", profile, stderr, err, want)
+		}
+	}
+	writeProfiles(t, home, `{"profiles": {"strong": {"baseurl": "http://x", "model": "big", "api_key": "secret-key"}}}`)
+	if stderr, err := run("-profile", "strong"); err == nil || !strings.Contains(stderr, "baseurl") || strings.Contains(stderr, "secret-key") {
+		t.Errorf("misspelled field: stderr %q, err %v", stderr, err)
+	}
+	if m.count() != 2 {
+		t.Errorf("%d requests, want 2", m.count())
+	}
+}
+
+func TestSandboxHidesProfiles(t *testing.T) {
+	t.Parallel()
+	if out, err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
+		t.Skipf("bubblewrap does not work here: %v %s", err, out)
+	}
+	home, err := os.MkdirTemp(".", "sandbox-test-") // not under /tmp, which the sandbox replaces
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(home) }()
+	home, _ = filepath.Abs(home)
+	peek := use("bash", map[string]any{"command": "cat ~/.agenth/config.json; echo x > ~/.agenth/config.json; echo went-on"})
+	m := newModel(t, peek, say("ok"), peek, say("ok"))
+	config := fmt.Sprintf(`{"profiles": {"p": {"base_url": %q, "model": "m", "api_key": "test-key"}}}`, m.URL)
+	writeProfiles(t, home, config)
+	work := filepath.Join(home, "work")
+	_ = os.Mkdir(work, 0o755)
+	for _, dir := range []string{work, home} { // home itself is mounted writable
+		cmd := agenth(m, "-profile", "p", "-p", "x", "-C", dir)
+		cmd.Env = append(cmd.Env, "HOME="+home)
+		if _, stderr, err := output(cmd); err != nil {
+			t.Fatal(stderr)
+		}
+		if strings.Contains(m.last(), "test-key") || !strings.Contains(m.last(), "went-on") {
+			t.Errorf("-C %s: %s", dir, m.last())
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(home, ".agenth", "config.json")); string(got) != config {
+		t.Errorf("a command changed the profiles: %s", got)
 	}
 }

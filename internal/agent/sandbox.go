@@ -58,7 +58,14 @@ func (b *sandbox) command(ctx context.Context, script string) *exec.Cmd {
 			args = append(args, "--ro-bind", conf, conf)
 		}
 	}
-	args = append(args, "--bind", b.dir, b.dir, "--chdir", b.dir, "--", "bash", "-c", script)
+	args = append(args, "--bind", b.dir, b.dir)
+	// Hides the API keys. After the bind of dir, which may hold the file.
+	if path, err := configPath(); err == nil {
+		if path, err = filepath.EvalSymlinks(path); err == nil {
+			args = append(args, "--ro-bind", "/dev/null", path)
+		}
+	}
+	args = append(args, "--chdir", b.dir, "--", "bash", "-c", script)
 	return exec.CommandContext(ctx, "bwrap", args...)
 }
 

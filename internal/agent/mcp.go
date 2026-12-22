@@ -89,7 +89,7 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 
 	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
-	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: "0.1.0"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: Version}, nil)
 	conn, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return fmt.Errorf("MCP server %q: %w %s", name, err, strings.TrimSpace(stderr.String()))
@@ -101,6 +101,7 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 		}
 		tool := Tool{
 			Name:        toolName(name, t.Name),
+			Title:       name + "__" + t.Name,
 			Description: t.Description,
 			Schema:      t.InputSchema,
 			Kind:        acp.ToolKindOther,

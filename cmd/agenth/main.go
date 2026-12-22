@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -27,19 +28,23 @@ Usage:
   agenth                serve ACP on stdin/stdout for a parent process
 
 Options:
+  -profile name use this profile from ~/.agenth/config.json for the model; the
+                AGENTH_ variables marked * are then ignored
+  -model name   model to use, instead of the profile's or AGENTH_MODEL
   -C dir        working directory for -p and -f (default ".")
   -mcp file     JSON file with "mcpServers" to connect
   -net          give sandboxed commands network access
   -no-sandbox   run commands without the sandbox
   -require-change
                 fail if no file in the working directory was changed
+  -version      show the version
   -h            show this help
 
 Environment:
-  AGENTH_MODEL      model name (required)
-  AGENTH_API_KEY    key for the model API, if it needs one
-  AGENTH_BASE_URL   OpenAI-compatible API (default https://api.openai.com/v1)
-  AGENTH_CONTEXT_TOKENS
+  AGENTH_MODEL *    model name (required without -profile or -model)
+  AGENTH_API_KEY *  key for the model API, if it needs one
+  AGENTH_BASE_URL * OpenAI-compatible API (default https://api.openai.com/v1)
+  AGENTH_CONTEXT_TOKENS *
                     drop old tool results past about this size (default 100000)
   AGENTH_PASS_ENV   more variables commands may see, as A,B (others are hidden)
 
@@ -66,14 +71,21 @@ func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("agenth", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // main prints errors and help
 	prompt := flags.String("p", "", "")
+	profile := flags.String("profile", "", "")
+	model := flags.String("model", "", "")
 	file := flags.String("f", "", "")
 	dir := flags.String("C", ".", "")
 	net := flags.Bool("net", false, "")
 	noSandbox := flags.Bool("no-sandbox", false, "")
 	requireChange := flags.Bool("require-change", false, "")
+	version := flags.Bool("version", false, "")
 	mcpFile := flags.String("mcp", "", "")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *version {
+		fmt.Println("agenth", agent.Version)
+		return nil
 	}
 	set := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -86,23 +98,24 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("-net is for the sandbox, so it cannot go with -no-sandbox")
 	}
 
-	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL"), ContextTokens: 100_000}
-	if llm.BaseURL == "" {
-		llm.BaseURL = "https://api.openai.com/v1"
+	var llm agent.LLM
+	var err error
+	if set["profile"] {
+		llm, err = agent.LoadProfile(*profile)
+	} else {
+		llm, err = envLLM()
 	}
+	if err != nil {
+		return err
+	}
+	llm.Model = cmp.Or(*model, llm.Model)
+	llm.BaseURL = cmp.Or(llm.BaseURL, agent.DefaultBaseURL)
+	llm.ContextTokens = cmp.Or(llm.ContextTokens, agent.DefaultContextTokens)
 	if llm.Model == "" {
-		return errors.New("AGENTH_MODEL is not set (see agenth -h)")
-	}
-	if v := os.Getenv("AGENTH_CONTEXT_TOKENS"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return fmt.Errorf("AGENTH_CONTEXT_TOKENS must be a positive number, not %q", v)
-		}
-		llm.ContextTokens = n
+		return errors.New("no model: set it in the profile, with -model or in AGENTH_MODEL (see agenth -h)")
 	}
 	var servers []acp.McpServer
 	if *mcpFile != "" {
-		var err error
 		if servers, err = agent.LoadMCPConfig(*mcpFile); err != nil {
 			return err
 		}
@@ -133,6 +146,18 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("the prompt is empty")
 	}
 	return runOnce(ctx, llm, agent.Options{Dir: *dir, Servers: servers, Sandbox: !*noSandbox, Net: *net, RequireChange: *requireChange}, *prompt)
+}
+
+func envLLM() (agent.LLM, error) {
+	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
+	if v := os.Getenv("AGENTH_CONTEXT_TOKENS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return llm, fmt.Errorf("AGENTH_CONTEXT_TOKENS must be a positive number, not %q", v)
+		}
+		llm.ContextTokens = n
+	}
+	return llm, nil
 }
 
 func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt string) error {

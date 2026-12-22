@@ -30,6 +30,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 	return []Tool{
 		{
 			Name:        "bash",
+			Title:       "bash",
 			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept.",
 			Schema: object([]string{"command"}, map[string]any{
 				"command":         prop("string", "The command to run"),
@@ -40,6 +41,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 		},
 		{
 			Name:        "read_file",
+			Title:       "read_file",
 			Description: "Read a text file in the working directory. Only the first 30000 bytes are returned; use bash for other ranges.",
 			Schema:      object([]string{"path"}, map[string]any{"path": prop("string", "File path")}),
 			Kind:        acp.ToolKindRead,
@@ -47,6 +49,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 		},
 		{
 			Name:        "write_file",
+			Title:       "write_file",
 			Description: "Create or overwrite a file in the working directory. Creates parent directories. To change part of a file, use edit_file.",
 			Schema: object([]string{"path", "content"}, map[string]any{
 				"path": prop("string", "File path"), "content": prop("string", "The whole new file content"),
@@ -56,6 +59,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
 		},
 		{
 			Name:        "edit_file",
+			Title:       "edit_file",
 			Description: "Replace one piece of text in a file in the working directory. The old text must occur exactly once, so include enough around it.",
 			Schema: object([]string{"path", "old", "new"}, map[string]any{
 				"path": prop("string", "File path"), "old": prop("string", "The exact text to replace"), "new": prop("string", "The text to put in its place"),

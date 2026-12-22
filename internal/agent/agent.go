@@ -47,10 +47,14 @@ var (
 	ErrMaxTokens = errors.New("model reply was cut at its token limit")
 )
 
+// Version is set by the release build.
+var Version = "dev"
+
 const systemPrompt = `You are an autonomous agent working in the directory %s.
 Complete the user's task with the tools you have, and check your work.
-Nobody can answer questions while you work, so make reasonable choices yourself.
-When you are done, reply with a short summary of the result.`
+%sWhen you are done, reply with a short summary of the result.`
+
+const unattended = "Nobody can answer questions while you work, so make reasonable choices yourself.\n"
 
 const commandFailed = `Your last command failed, so the work is not verified. ` +
 	`Fix the problem and check again. If the failure is expected or cannot be fixed, say why. ` +
@@ -68,6 +72,7 @@ var errNotAllowed = errors.New("permission denied")
 // Tool is one function the model can call.
 type Tool struct {
 	Name        string
+	Title       string // the name to show, with an MCP tool's own spelling
 	Description string
 	Schema      any
 	Kind        acp.ToolKind
@@ -84,7 +89,8 @@ type Observer struct {
 
 // Session is one conversation in one directory. It is not safe for concurrent runs.
 type Session struct {
-	Turns, Tokens int
+	Turns, Tokens             int
+	InputTokens, OutputTokens int
 
 	llm        LLM
 	root       *os.Root
@@ -103,6 +109,7 @@ type Options struct {
 	Sandbox bool // run bash in bubblewrap
 	Net     bool // give the sandbox network access
 
+	Attended      bool // a parent drives the session and may offer a way to ask questions
 	RequireChange bool // a run that changes no file in Dir fails with ErrNoChange
 }
 
@@ -121,7 +128,11 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	system := fmt.Sprintf(systemPrompt, dir)
+	alone := unattended
+	if opts.Attended {
+		alone = ""
+	}
+	system := fmt.Sprintf(systemPrompt, dir, alone)
 	switch text, err := readText(root, "AGENTS.md"); {
 	case err == nil:
 		system += "\n\nInstructions from the project's AGENTS.md:\n\n" + text
@@ -190,6 +201,8 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		}
 		s.Turns++
 		s.Tokens += out.Usage.TotalTokens
+		s.InputTokens += out.Usage.PromptTokens
+		s.OutputTokens += out.Usage.CompletionTokens
 		reply := out.Choices[0].Message.message
 		reply.Role = "assistant"
 		text := ""
