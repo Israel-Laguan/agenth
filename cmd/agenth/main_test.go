@@ -699,6 +699,7 @@ func TestProfiles(t *testing.T) {
 	writeProfiles(t, home, fmt.Sprintf(`{"profiles": {
 		"strong": {"base_url": %q, "model": "big", "api_key": "test-key", "context_tokens": 5000},
 		"no-model": {"base_url": %q, "api_key": "test-key"},
+		"no-url": {"model": "big", "api_key": "test-key"},
 		"negative": {"model": "big", "context_tokens": -1}}}`, m.URL, m.URL))
 	for _, c := range []struct{ profile, override, model string }{{"strong", "", "big"}, {"no-model", "other", "other"}} {
 		stderr, err := run("-profile", c.profile, "-model", c.override)
@@ -706,7 +707,7 @@ func TestProfiles(t *testing.T) {
 			t.Errorf("%v: stderr %q, err %v", c, stderr, err)
 		}
 	}
-	for profile, want := range map[string]string{"no-model": "no model", "negative": "positive number", "nope": "only: negative, no-model, strong", "": "has no profile"} {
+	for profile, want := range map[string]string{"no-model": "no model", "no-url": "no base_url", "negative": "positive number", "nope": "only: negative, no-model, no-url, strong", "": "has no profile"} {
 		if stderr, err := run("-profile", profile); err == nil || !strings.Contains(stderr, want) {
 			t.Errorf("profile %q: stderr %q, err %v; want %q", profile, stderr, err, want)
 		}
@@ -732,22 +733,36 @@ func TestSandboxHidesProfiles(t *testing.T) {
 	defer func() { _ = os.RemoveAll(home) }()
 	home, _ = filepath.Abs(home)
 	peek := use("bash", map[string]any{"command": "cat ~/.agenth/config.json; echo x > ~/.agenth/config.json; echo went-on"})
-	m := newModel(t, peek, say("ok"), peek, say("ok"))
+	m := newModel(t, peek, say("ok"),
+		use("bash", map[string]any{"command": "rm link"}), use("bash", map[string]any{"command": "cat ../keys.json; echo tried"}), say("ok"))
 	config := fmt.Sprintf(`{"profiles": {"p": {"base_url": %q, "model": "m", "api_key": "test-key"}}}`, m.URL)
 	writeProfiles(t, home, config)
 	work := filepath.Join(home, "work")
 	_ = os.Mkdir(work, 0o755)
-	for _, dir := range []string{work, home} { // home itself is mounted writable
+	run := func(dir string) (string, error) {
 		cmd := agenth(m, "-profile", "p", "-p", "x", "-C", dir)
 		cmd.Env = append(cmd.Env, "HOME="+home)
-		if _, stderr, err := output(cmd); err != nil {
-			t.Fatal(stderr)
-		}
-		if strings.Contains(m.last(), "test-key") || !strings.Contains(m.last(), "went-on") {
-			t.Errorf("-C %s: %s", dir, m.last())
-		}
+		_, stderr, err := output(cmd)
+		return stderr, err
 	}
-	if got, _ := os.ReadFile(filepath.Join(home, ".agenth", "config.json")); string(got) != config {
+	if stderr, err := run(work); err != nil || strings.Contains(m.last(), "test-key") || !strings.Contains(m.last(), "went-on") {
+		t.Errorf("stderr %q, err %v: %s", stderr, err, m.last())
+	}
+	if stderr, err := run(home); err == nil || !strings.Contains(stderr, "contains your API keys") || m.count() != 2 {
+		t.Errorf("home as the working directory: stderr %q, err %v", stderr, err)
+	}
+	// A command must not reach the keys by removing a link that leads to them.
+	real, link := filepath.Join(home, "keys.json"), filepath.Join(work, "link")
+	_ = os.Rename(filepath.Join(home, ".agenth", "config.json"), real)
+	_ = os.Symlink(real, link)
+	_ = os.Symlink(link, filepath.Join(home, ".agenth", "config.json"))
+	if stderr, err := run(work); err != nil || strings.Contains(m.last(), "test-key") || !strings.Contains(m.last(), "tried") {
+		t.Errorf("linked: stderr %q, err %v: %s", stderr, err, m.last())
+	}
+	if _, err := os.Lstat(link); err == nil {
+		t.Error("the link was not removed, so nothing was tested")
+	}
+	if got, _ := os.ReadFile(real); string(got) != config {
 		t.Errorf("a command changed the profiles: %s", got)
 	}
 }

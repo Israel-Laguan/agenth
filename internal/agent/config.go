@@ -49,6 +49,9 @@ func LoadProfile(name string) (LLM, error) {
 	if !ok {
 		return LLM{}, fmt.Errorf("%s has no profile %q, only: %s", path, name, strings.Join(slices.Sorted(maps.Keys(cfg.Profiles)), ", "))
 	}
+	if p.APIKey != "" && p.BaseURL == "" {
+		return LLM{}, fmt.Errorf("%s: profile %q has an api_key but no base_url to send it to", path, name)
+	}
 	if p.ContextTokens < 0 {
 		return LLM{}, fmt.Errorf("%s: profile %q: context_tokens must be a positive number", path, name)
 	}

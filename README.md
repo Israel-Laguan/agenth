@@ -74,7 +74,7 @@ it holds keys) and pick one with `agenth -profile strong -p "..."`:
 }
 ```
 
-`-model` overrides the profile's model. The model settings in the environment
+A profile with a key needs a `base_url`. `-model` overrides the profile's model. The model settings in the environment
 are ignored with `-profile`, so a key never goes to another profile's URL.
 
 ## Use it from agentd
@@ -172,15 +172,16 @@ With `-p` and `-f` nobody approves commands, so `bash` runs in a
   command could then also send out files it can read.
 - If the sandbox cannot run, agenth stops. `-no-sandbox` runs commands with your
   user's full rights, for example inside a container or on macOS.
-- It cannot read `~/.agenth/config.json`, where your API keys are.
+- It cannot read `~/.agenth/config.json`, where your API keys are. If that file is
+  inside the working directory, agenth stops.
 
 The sandbox does not cover:
 
 - ACP sessions, where the parent approves each call. agentd also runs agenth in
   its own jail.
 - MCP servers.
-- `read_file`, which can read your profiles if you make your home directory, or
-  `~/.agenth`, the working directory.
+- `read_file` in ACP sessions and with `-no-sandbox`: it can read your profiles
+  if they are inside the working directory.
 - Secrets in files `bash` can read, such as `~/.aws`: what it prints goes to the
   model. Without the sandbox, a command can also find hidden variables.
 - Files changed in the working directory, such as build scripts or `.git/hooks`,

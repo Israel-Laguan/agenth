@@ -14,26 +14,29 @@ import (
 func TestModelRetries(t *testing.T) {
 	defer func(d time.Duration) { retryDelay = d }(retryDelay)
 	retryDelay = time.Millisecond
-	date := func(d time.Duration) string { return time.Now().Add(d).UTC().Format(http.TimeFormat) }
 	for name, c := range map[string]struct {
 		status, failures int
 		retryAfter       string
+		dateIn           time.Duration // Retry-After as a date this far ahead
 		requests         int
 		wait             time.Duration
 		err              string
 	}{
-		"rate limit clears":   {429, 6, "", 7, 0, ""},
-		"rate limit stays":    {429, 99, "", 7, 0, "429"},
-		"server error stays":  {503, 99, "", 4, 0, "503"},
-		"bad request":         {400, 99, "1", 1, 0, "400"},
-		"waits as told":       {429, 1, "1", 2, time.Second, ""},
-		"waits until a date":  {503, 1, date(3 * time.Second), 2, time.Second, ""},
-		"date in the past":    {429, 1, date(-time.Hour), 2, 0, ""},
-		"quota spent for now": {429, 99, "3600", 1, 0, "retry after 1h0m0s"},
+		"rate limit clears":   {429, 6, "", 0, 7, 0, ""},
+		"rate limit stays":    {429, 99, "", 0, 7, 0, "429"},
+		"server error stays":  {503, 99, "", 0, 4, 0, "503"},
+		"bad request":         {400, 99, "1", 0, 1, 0, "400"},
+		"waits as told":       {429, 1, "1", 0, 2, time.Second, ""},
+		"waits until a date":  {503, 1, "", 3 * time.Second, 2, time.Second, ""},
+		"date in the past":    {429, 1, "", -time.Hour, 2, 0, ""},
+		"quota spent for now": {429, 99, "3600", 0, 1, 0, "retry after 1h0m0s"},
 	} {
 		requests := 0
 		web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			if requests++; requests <= c.failures {
+				if c.dateIn != 0 {
+					c.retryAfter = time.Now().Add(c.dateIn).UTC().Format(http.TimeFormat)
+				}
 				w.Header().Set("Retry-After", c.retryAfter)
 				w.WriteHeader(c.status)
 				return
