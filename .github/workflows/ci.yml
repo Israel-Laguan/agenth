@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Set up bubblewrap
+        # Ubuntu blocks the user namespaces bubblewrap needs. The last line
+        # fails the job if it still cannot run, since the sandbox test would skip.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / true
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Check that it compiles for macOS
+        run: GOOS=darwin go vet ./...

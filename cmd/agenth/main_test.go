@@ -1,0 +1,577 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	acp "github.com/coder/acp-go-sdk"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// The test binary doubles as agenth itself and as an MCP server.
+func TestMain(m *testing.M) {
+	switch os.Getenv("AGENTH_TEST_AS") {
+	case "agenth":
+		_ = os.Setenv("AGENTH_TEST_AS", "")
+		main()
+		os.Exit(0)
+	case "mcp":
+		_ = echoServer().Run(context.Background(), &mcp.StdioTransport{})
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func echoServer() *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{Name: "echo", Version: "1"}, nil)
+	type in struct {
+		Text string `json:"text"`
+	}
+	mcp.AddTool(server, &mcp.Tool{Name: "echo.it", Description: "echo"},
+		func(_ context.Context, _ *mcp.CallToolRequest, args in) (*mcp.CallToolResult, any, error) {
+			text := "echo:" + args.Text + " key:" + os.Getenv("AGENTH_API_KEY")
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+		})
+	return server
+}
+
+// fakeModel answers each request with the next scripted reply and records requests.
+type fakeModel struct {
+	*httptest.Server
+	mu       sync.Mutex
+	replies  []string
+	requests []string
+}
+
+func newModel(t *testing.T, replies ...string) *fakeModel {
+	m := &fakeModel{replies: replies}
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body bytes.Buffer
+		_, _ = body.ReadFrom(r.Body)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.requests = append(m.requests, body.String())
+		if r.Header.Get("Authorization") != "Bearer test-key" || len(m.replies) == 0 {
+			http.Error(w, "no reply scripted", http.StatusBadRequest)
+			return
+		}
+		reply := m.replies[0]
+		m.replies = m.replies[1:]
+		if reply == "503" {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"choices":[{"message":%s}],"usage":{"total_tokens":5}}`, reply)
+	}))
+	t.Cleanup(m.Close)
+	return m
+}
+
+func (m *fakeModel) last() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.requests[len(m.requests)-1]
+}
+
+func (m *fakeModel) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.requests)
+}
+
+func say(text string) string { return fmt.Sprintf(`{"content":%q}`, text) }
+
+func use(tool string, args map[string]any) string {
+	raw, _ := json.Marshal(args)
+	return fmt.Sprintf(`{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":%q,"arguments":%q}}]}`, tool, raw)
+}
+
+func agenth(m *fakeModel, args ...string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.Env = append(os.Environ(), "AGENTH_TEST_AS=agenth", "AGENTH_MODEL=fake", "AGENTH_API_KEY=test-key", "AGENTH_BASE_URL="+m.URL)
+	return cmd
+}
+
+func output(cmd *exec.Cmd) (stdout, stderr string, err error) {
+	var o, e bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &o, &e
+	err = cmd.Run()
+	return o.String(), e.String(), err
+}
+
+func TestPromptRunsToolsAndPrintsOnlyTheReply(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	m := newModel(t, "503",
+		use("write_file", map[string]any{"path": "sub/a.txt", "content": "hello"}),
+		use("read_file", map[string]any{"path": "../outside"}),
+		use("bash", map[string]any{"command": `cat sub/a.txt; echo " key:$AGENTH_API_KEY."; exit 3`}),
+		say("too early"), say("all done"))
+	stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "do it", "-C", dir))
+	if err != nil || stdout != "all done\n" {
+		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
+	}
+	if want := "agenth: working (model fake)\nagenth: done (5 turns, 25 tokens)\n"; stderr != want {
+		t.Errorf("stderr %q, want %q", stderr, want)
+	}
+	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed"} {
+		if !strings.Contains(m.last(), want) {
+			t.Errorf("tool results lack %q: %s", want, m.last())
+		}
+	}
+}
+
+func TestFilePromptWithMCPOverStdioAndHTTP(t *testing.T) {
+	t.Parallel()
+	var auth string
+	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		auth = r.Header.Get("X-Token")
+		return echoServer()
+	}, nil)
+	web := httptest.NewServer(handler)
+	defer web.Close()
+	dir := t.TempDir()
+	task, cfg := filepath.Join(dir, "task.md"), filepath.Join(dir, "mcp.json")
+	conf, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
+		"local": map[string]any{"command": os.Args[0], "env": map[string]string{"AGENTH_TEST_AS": "mcp"}},
+		"web":   map[string]any{"url": web.URL, "headers": map[string]string{"X-Token": "tok"}},
+	}})
+	_ = os.WriteFile(task, []byte("task from file"), 0o600)
+	_ = os.WriteFile(cfg, conf, 0o600)
+
+	m := newModel(t, use("local__echo_it", map[string]any{"text": "one"}), use("web__echo_it", map[string]any{"text": "two"}), say("ok"))
+	stdout, stderr, err := output(agenth(m, "-no-sandbox", "-f", task, "-mcp", cfg, "-C", dir))
+	if err != nil || stdout != "ok\n" {
+		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
+	}
+	for _, want := range []string{"task from file", `echo:one key:\n`, "echo:two", `"additionalProperties":false`} {
+		if !strings.Contains(m.last(), want) {
+			t.Errorf("request lacks %q: %s", want, m.last())
+		}
+	}
+	if auth != "tok" {
+		t.Errorf("MCP header = %q", auth)
+	}
+}
+
+func TestStartupErrors(t *testing.T) {
+	t.Parallel()
+	m := newModel(t)
+	for want, args := range map[string][]string{
+		"use -p or -f, not both":  {"-p", "x", "-f", "y"},
+		"the prompt is empty":     {"-p", " "},
+		"flag provided but":       {"-nope"},
+		"no reply scripted":       {"-no-sandbox", "-p", "x"},
+		"no such file":            {"-f", "/does/not/exist"},
+		"unexpected argument":     {"hello"},
+		"-C needs -p or -f: over": {"-C", "/"},
+		"cannot go with":          {"-net", "-no-sandbox", "-p", "x"},
+		"over ACP there is no":    {"-net"},
+		"directory cannot be /":   {"-p", "x", "-C", "/"},
+	} {
+		stdout, stderr, err := output(agenth(m, args...))
+		if err == nil || stdout != "" || !strings.Contains(stderr, want) {
+			t.Errorf("%v: stdout %q, stderr %q, err %v; want %q", args, stdout, stderr, err, want)
+		}
+	}
+	if stdout, _, err := output(agenth(m, "-h")); err != nil || stdout != usage {
+		t.Errorf("-h printed %q, err %v", stdout, err)
+	}
+}
+
+// parent is the ACP client side.
+type parent struct {
+	acp.Client // panics on anything the agent should not call
+	mu         sync.Mutex
+	answer     acp.PermissionOptionId
+	asked      []string
+	text       string
+	started    chan struct{}
+}
+
+func (p *parent) RequestPermission(_ context.Context, r acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	raw, _ := json.Marshal(r.ToolCall.RawInput)
+	p.asked = append(p.asked, *r.ToolCall.Title+" "+string(raw))
+	return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeSelected(p.answer)}, nil
+}
+
+func (p *parent) SessionUpdate(_ context.Context, n acp.SessionNotification) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c := n.Update.AgentMessageChunk; c != nil {
+		p.text += c.Content.Text.Text
+	}
+	if n.Update.ToolCall != nil {
+		p.started <- struct{}{}
+	}
+	return nil
+}
+
+func startACP(t *testing.T, m *fakeModel, p *parent) (*acp.ClientSideConnection, func()) {
+	p.started = make(chan struct{}, 10)
+	cmd := agenth(m)
+	in, _ := cmd.StdinPipe()
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	conn := acp.NewClientSideConnection(p, in, out)
+	return conn, func() {
+		_ = in.Close()
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("agenth exit: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Error("agenth did not exit when the parent disconnected")
+		}
+	}
+}
+
+func TestACPSession(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	m := newModel(t,
+		use("bash", map[string]any{"command": "touch denied"}), say("first"),
+		use("echo__echo_it", map[string]any{"text": "hi"}), say("second"))
+	p := &parent{answer: "reject"}
+	conn, stop := startACP(t, m, p)
+	defer stop()
+	if _, err := conn.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber}); err != nil {
+		t.Fatal(err)
+	}
+	server := acp.McpServer{Stdio: &acp.McpServerStdio{Name: "echo", Command: os.Args[0], Args: []string{},
+		Env: []acp.EnvVariable{{Name: "AGENTH_TEST_AS", Value: "mcp"}}}}
+	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{server}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := func(text string) {
+		t.Helper()
+		r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock(text)}})
+		if err != nil || r.StopReason != acp.StopReasonEndTurn {
+			t.Fatalf("prompt: %v, %v", r.StopReason, err)
+		}
+	}
+	prompt("order one")
+	if _, err := os.Stat(filepath.Join(dir, "denied")); err == nil {
+		t.Error("a rejected command ran")
+	}
+	if !strings.Contains(m.last(), "permission denied") {
+		t.Errorf("model was not told: %s", m.last())
+	}
+	p.mu.Lock()
+	p.answer = "once"
+	p.mu.Unlock()
+	prompt("order two")
+	for _, want := range []string{"order one", "order two", "echo:hi"} {
+		if !strings.Contains(m.last(), want) {
+			t.Errorf("history lacks %q: %s", want, m.last())
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.asked) != 2 || !strings.Contains(p.asked[0], "touch denied") || p.text != "firstsecond" {
+		t.Errorf("asked %q, text %q", p.asked, p.text)
+	}
+	if _, err := conn.CloseSession(ctx, acp.CloseSessionRequest{SessionId: s.SessionId}); err != nil {
+		t.Error(err)
+	}
+}
+
+// A cancel and a disconnect must both kill the running command, children included.
+func TestACPStopsRunningCommand(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"cancel", "disconnect"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			m := newModel(t, use("bash", map[string]any{"command": "(touch began; sleep 2; touch survived) & wait"}))
+			p := &parent{answer: "always"}
+			conn, stop := startACP(t, m, p)
+			s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan acp.StopReason, 1)
+			go func() {
+				r, _ := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
+				result <- r.StopReason
+			}()
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				if _, err := os.Stat(filepath.Join(dir, "began")); err == nil {
+					break
+				} else if time.Now().After(deadline) {
+					t.Fatal("command never started")
+				}
+			}
+			if how == "cancel" {
+				_ = conn.Cancel(ctx, acp.CancelNotification{SessionId: s.SessionId})
+				if r := <-result; r != acp.StopReasonCancelled {
+					t.Errorf("stop reason %q", r)
+				}
+			}
+			stop()
+			time.Sleep(2500 * time.Millisecond)
+			if _, err := os.Stat(filepath.Join(dir, "survived")); err == nil {
+				t.Error("the command outlived the stop")
+			}
+		})
+	}
+}
+
+func TestEditsNeverLoseText(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	small, big := filepath.Join(dir, "small"), filepath.Join(dir, "big")
+	bigText := strings.Repeat("0123456789", 4000) + "the end"
+	_ = os.WriteFile(small, []byte("one two two aaa"), 0o755)
+	_ = os.WriteFile(big, []byte(bigText), 0o600)
+	edit := func(path, from, to string) string {
+		return use("edit_file", map[string]any{"path": path, "old": from, "new": to})
+	}
+	m := newModel(t,
+		edit("small", "one", "1"), edit("small", "two", "2"), edit("small", "aa", "b"), edit("small", "none", "x"), edit("small", "", "x"),
+		edit("../small", "one", "x"),
+		use("write_file", map[string]any{"path": "big", "content": "cut"}), edit("big", "the end", "THE END"),
+		say("ok"))
+	if _, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", dir)); err != nil {
+		t.Fatal(stderr)
+	}
+	if got, _ := os.ReadFile(small); string(got) != "1 two two aaa" {
+		t.Errorf("small = %q", got)
+	}
+	if info, _ := os.Stat(small); info.Mode().Perm() != 0o755 {
+		t.Errorf("mode changed to %v", info.Mode())
+	}
+	if got, _ := os.ReadFile(big); string(got) != strings.Repeat("0123456789", 4000)+"THE END" {
+		t.Errorf("big has %d bytes", len(got))
+	}
+	for _, want := range []string{"more than once", "not in the file", "cannot be empty", "path escapes", "too large to have been read whole"} {
+		if !strings.Contains(m.last(), want) {
+			t.Errorf("no %q in %s", want, m.last())
+		}
+	}
+}
+
+func TestStuckRunStops(t *testing.T) {
+	t.Parallel()
+	same := use("bash", map[string]any{"command": "echo same"})
+	changing := use("bash", map[string]any{"command": "echo x >> log; wc -l < log"})
+	m := newModel(t, changing, changing, changing, changing, same, same, same, say("never asked"))
+	stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+	if err == nil || stdout != "" || !strings.Contains(stderr, "3 times in a row") || m.count() != 7 {
+		t.Errorf("stdout %q, stderr %q, err %v, %d requests", stdout, stderr, err, m.count())
+	}
+}
+
+func TestACPSessionGoesOnAfterStuck(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	same := use("bash", map[string]any{"command": "echo same"})
+	m := newModel(t, same, same, same, say("fine"))
+	p := &parent{answer: "always"}
+	conn, stop := startACP(t, m, p)
+	defer stop()
+	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []acp.StopReason{acp.StopReasonMaxTurnRequests, acp.StopReasonEndTurn} {
+		r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
+		if err != nil || r.StopReason != want {
+			t.Fatalf("stop %q, err %v; want %q", r.StopReason, err, want)
+		}
+	}
+	if n := strings.Count(m.last(), `"tool_call_id"`); n != 3 {
+		t.Errorf("%d tool results in history, want 3", n)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !strings.Contains(p.text, "3 times in a row") {
+		t.Errorf("the parent was not told why: %q", p.text)
+	}
+}
+
+func TestOldResultsAreTrimmed(t *testing.T) {
+	t.Parallel()
+	print := func(c string) string {
+		return use("bash", map[string]any{"command": "printf '" + c + "%.0s' $(seq 9000)"})
+	}
+	m := newModel(t, print("A"), print("B"), print("C"), say("ok"))
+	cmd := agenth(m, "-no-sandbox", "-p", "the task", "-C", t.TempDir())
+	cmd.Env = append(cmd.Env, "AGENTH_CONTEXT_TOKENS=8000")
+	if _, stderr, err := output(cmd); err != nil {
+		t.Fatal(stderr)
+	}
+	run := func(c string) bool { return strings.Contains(m.last(), strings.Repeat(c, 9000)) }
+	if run("A") || !run("C") || !strings.Contains(m.last(), "the task") {
+		t.Errorf("A kept: %v, C kept: %v", run("A"), run("C"))
+	}
+	if n := strings.Count(m.last(), `"tool_call_id"`); n != 3 || !strings.Contains(m.last(), "old result removed") {
+		t.Errorf("%d results in history, want 3 with a marker", n)
+	}
+	cmd = agenth(m, "-p", "x")
+	cmd.Env = append(cmd.Env, "AGENTH_CONTEXT_TOKENS=lots")
+	if _, stderr, err := output(cmd); err == nil || !strings.Contains(stderr, "positive number") {
+		t.Errorf("bad limit: %q, %v", stderr, err)
+	}
+}
+
+func TestSandbox(t *testing.T) {
+	t.Parallel()
+	if out, err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
+		t.Skipf("bubblewrap does not work here: %v %s", err, out)
+	}
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, "reached") }))
+	defer web.Close()
+	fetch := "exec 3<>/dev/tcp/" + strings.Replace(strings.TrimPrefix(web.URL, "http://"), ":", "/", 1) +
+		` && printf 'GET / HTTP/1.0\r\n\r\n' >&3 && cat <&3`
+
+	// Not under /tmp, which the sandbox replaces: this must fail for being read-only.
+	base, err := os.MkdirTemp(".", "sandbox-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(base) }()
+	base, _ = filepath.Abs(base)
+	dir := filepath.Join(base, "work")
+	_ = os.Mkdir(dir, 0o755)
+	bash := func(script string) string { return use("bash", map[string]any{"command": script}) }
+
+	for _, net := range []bool{false, true} {
+		m := newModel(t,
+			bash("echo in > inside; echo out > ../outside"),
+			bash("echo kept > /tmp/note; mkdir -p /tmp/ro/x; chmod 555 /tmp/ro"),
+			bash("cat /tmp/note; ls /run | grep -v resolv | head -3; echo end-of-run"),
+			bash(fetch),
+			use("bash", map[string]any{"command": "(sleep 3; touch survived) & wait", "timeout_seconds": 1}),
+			say("ok"), say("ok"))
+		args := []string{"-p", "x", "-C", dir}
+		if net {
+			args = append(args, "-net")
+		}
+		tmp := t.TempDir()
+		cmd := agenth(m, args...)
+		cmd.Env = append(cmd.Env, "TMPDIR="+tmp)
+		if _, stderr, err := output(cmd); err != nil {
+			t.Fatal(stderr)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "inside")); err != nil {
+			t.Error(err)
+		}
+		if _, err := os.Stat(filepath.Join(base, "outside")); err == nil {
+			t.Error("a command wrote outside the working directory")
+		}
+		for _, want := range []string{"Read-only file system", "kept", "killed after 1s"} {
+			if !strings.Contains(m.last(), want) {
+				t.Errorf("no %q in %s", want, m.last())
+			}
+		}
+		if got := strings.Contains(m.last(), "reached"); got != net {
+			t.Errorf("net %v: reached the server: %v: %s", net, got, m.last())
+		}
+		if left, _ := os.ReadDir(tmp); len(left) != 0 {
+			t.Errorf("left behind: %v", left)
+		}
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "survived")); err == nil {
+		t.Error("a timed out command lived on")
+	}
+}
+
+func TestNoSandboxMeansNoRun(t *testing.T) {
+	t.Parallel()
+	m := newModel(t, say("ran"))
+	run := func(args ...string) (string, string, error) {
+		cmd := agenth(m, args...)
+		cmd.Env = append(cmd.Env, "PATH="+t.TempDir())
+		return output(cmd)
+	}
+	if _, stderr, err := run("-p", "x"); err == nil || !strings.Contains(stderr, "use -no-sandbox") || m.count() != 0 {
+		t.Errorf("stderr %q, err %v, %d requests", stderr, err, m.count())
+	}
+	if stdout, stderr, err := run("-no-sandbox", "-p", "x"); err != nil || stdout != "ran\n" {
+		t.Errorf("stdout %q, stderr %q, err %v", stdout, stderr, err)
+	}
+}
+
+func TestCommandsSeeOnlyListedVariables(t *testing.T) {
+	t.Parallel()
+	m := newModel(t, use("bash", map[string]any{"command": "env | sort"}), say("ok"))
+	cmd := agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir())
+	cmd.Env = append(cmd.Env, "MY_TOKEN=hidden-value", "JAVA_HOME=/java", "OTHER=shown-value", "LC_ALL=C", "AGENTH_PASS_ENV=JAVA_HOME,OTHER,AGENTH_API_KEY")
+	if _, stderr, err := output(cmd); err != nil {
+		t.Fatal(stderr)
+	}
+	for _, want := range []string{"CI=true", "NO_COLOR=1", "PATH=", "LC_ALL=C", "JAVA_HOME=/java", "shown-value"} {
+		if !strings.Contains(m.last(), want) {
+			t.Errorf("no %q in %s", want, m.last())
+		}
+	}
+	for _, secret := range []string{"hidden-value", "test-key"} {
+		if strings.Contains(m.last(), secret) {
+			t.Errorf("a command saw %q", secret)
+		}
+	}
+}
+
+func TestReminderAfterFailedCommand(t *testing.T) {
+	t.Parallel()
+	bash := func(script string) string { return use("bash", map[string]any{"command": script}) }
+	for name, c := range map[string]struct {
+		replies  []string
+		requests int
+	}{
+		"fixed before the end":  {[]string{bash("false"), bash("true"), say("ok")}, 3},
+		"fixed after reminder":  {[]string{bash("false"), say("early"), bash("true"), say("ok")}, 4},
+		"reminded only once":    {[]string{bash("false"), say("early"), bash("false"), say("ok")}, 4},
+		"no command, no remark": {[]string{say("ok")}, 1},
+	} {
+		m := newModel(t, c.replies...)
+		stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+		if err != nil || stdout != "ok\n" || m.count() != c.requests {
+			t.Errorf("%s: stdout %q, stderr %q, %d requests, want %d", name, stdout, stderr, m.count(), c.requests)
+		}
+	}
+}
+
+func TestProjectInstructions(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "AGENTS.md")
+	_ = os.WriteFile(path, []byte("Always use tabs."), 0o600)
+	m := newModel(t, say("ok"))
+	if _, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", dir)); err != nil || !strings.Contains(m.last(), "Always use tabs.") {
+		t.Errorf("stderr %q, request %s", stderr, m.last())
+	}
+	// A project must not be able to send the model a file from elsewhere.
+	_ = os.Remove(path)
+	_ = os.Symlink("/etc/passwd", path)
+	if _, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", dir)); err == nil || !strings.Contains(stderr, "AGENTS.md") || m.count() != 1 {
+		t.Errorf("stderr %q, err %v, %d requests", stderr, err, m.count())
+	}
+}
