@@ -178,7 +178,7 @@ func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt stri
 	}
 	defer func() { _ = s.Close() }()
 	status("working (model %s)", describe(llm))
-	reply, err := s.Run(ctx, prompt, agent.Observer{})
+	reply, err := s.Run(ctx, prompt, agent.Observer{Retry: func(text string) { status("%s", text) }})
 	if reply != "" {
 		fmt.Println(reply)
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ func builtinTools(root *os.Root, dir string, box *sandbox, left *groups) []Tool 
 		{
 			Name:        "bash",
 			Title:       "bash",
-			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept. Do not pipe a test run into head or tail, as that hides its failure." + servers,
+			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept." + servers,
 			Schema: object([]string{"command"}, map[string]any{
 				"command":         prop("string", "The command to run"),
 				"timeout_seconds": prop("integer", "Kill the command after this long (default 120, max 1800)"),
@@ -86,17 +87,18 @@ func prop(kind, description string) map[string]any {
 }
 
 // groups are the process groups of commands that left something running.
-type groups []int
-
-func (g *groups) add(id int) {
-	*g = slices.DeleteFunc(*g, func(id int) bool { return !running(id) }) // their numbers may be used again
-	*g = append(*g, id)
+type groups struct {
+	ids  []int
+	mark string // for the reaper, which finds those that left their group
 }
 
-// shortcut: a process that left its group, as with setsid, is missed; run
-// commands in a PID namespace or cgroup when that matters.
+func (g *groups) add(id int) {
+	g.ids = slices.DeleteFunc(g.ids, func(id int) bool { return !running(id) }) // their numbers may be used again
+	g.ids = append(g.ids, id)
+}
+
 func (g *groups) kill() error {
-	for _, id := range *g {
+	for _, id := range g.ids {
 		_ = syscall.Kill(-id, syscall.SIGKILL)
 	}
 	return nil
@@ -105,6 +107,14 @@ func (g *groups) kill() error {
 func running(group int) bool { return syscall.Kill(-group, 0) == nil }
 
 const stillRuns = "\n[something this command started may still be running; it is stopped when the session ends]"
+
+// A command that ends in one of these would hide a failure before it.
+var showsOnly = regexp.MustCompile(`\|&?\s*(head|tail|tee|cat)\b[^|\\]*$`)
+
+// firstFailure ends a script like its last pipe's first failed part. 141 is
+// how a program ends when head has read enough.
+const firstFailure = `
+for s in "${PIPESTATUS[@]}"; do [ $s = 0 ] || [ $s = 141 ] || exit $s; done`
 
 func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw json.RawMessage) (string, error) {
 	var args struct {
@@ -117,6 +127,9 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 	if strings.TrimSpace(args.Command) == "" {
 		return "", fmt.Errorf("%w: command is required", errBadArgs)
 	}
+	if showsOnly.MatchString(args.Command) {
+		args.Command += firstFailure
+	}
 	timeout := defaultTimeout
 	if seconds, _ := args.Timeout.Float64(); seconds > 0 {
 		timeout = time.Duration(min(seconds, maxTimeout.Seconds()) * float64(time.Second))
@@ -128,7 +141,7 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 		cmd = box.command(ctx, args.Command)
 	}
 	cmd.Dir = dir
-	cmd.Env = bashEnv()
+	cmd.Env = append(bashEnv(), left.mark)
 	// Own process group, so a timeout or cancel also kills what bash started.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

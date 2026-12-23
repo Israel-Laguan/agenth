@@ -20,7 +20,10 @@ func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reade
 	ctx, end := context.WithCancel(ctx)
 	defer end()
 	a := &acpAgent{ctx: ctx, llm: llm, servers: servers, sessions: map[acp.SessionId]*acpSession{}, ready: make(chan struct{})}
-	a.conn = acp.NewAgentSideConnection(a, out, in)
+	fromParent, toSDK := io.Pipe()
+	defer func() { _ = fromParent.Close() }()
+	go a.readInput(in, toSDK, out)
+	a.conn = acp.NewAgentSideConnection(a, out, fromParent)
 	a.conn.SetLogger(slog.New(slog.DiscardHandler))
 	close(a.ready)
 	select {
@@ -57,9 +60,10 @@ type acpSession struct {
 	running sync.Mutex      // held for one prompt at a time
 	allowed map[string]bool // tools the parent always allows; guarded by running
 
-	mu     sync.Mutex
-	work   context.Context // for the current prompt and those that wait
-	cancel context.CancelFunc
+	mu      sync.Mutex
+	cancels int             // how many so far
+	work    context.Context // for the prompts since the last cancel
+	cancel  context.CancelFunc
 }
 
 func (s *acpSession) close() {
@@ -130,7 +134,14 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		return acp.PromptResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
 	}
 	s.mu.Lock()
+	if s.work.Err() != nil && s.ctx.Err() == nil {
+		s.work, s.cancel = context.WithCancel(s.ctx)
+	}
 	ctx := s.work
+	if before, ok := p.Meta[cancelsKey].(float64); ok && int(before) < s.cancels { // cancelled before it got here
+		s.mu.Unlock()
+		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+	}
 	s.mu.Unlock()
 	s.running.Lock()
 	defer s.running.Unlock()
@@ -153,13 +164,13 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 	// ACP has no stop reason for most of these, so the text says why.
 	explain := func() { say(err.Error()) }
 	switch {
+	case ctx.Err() != nil: // also when the last reply was already there
+		return acp.PromptResponse{StopReason: acp.StopReasonCancelled, Usage: usage}, nil
 	case err == nil:
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
 	case errors.Is(err, ErrCommandFailed):
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
-	case ctx.Err() != nil:
-		return acp.PromptResponse{StopReason: acp.StopReasonCancelled, Usage: usage}, nil
 	case errors.Is(err, ErrStuck), errors.Is(err, ErrRepeating), errors.Is(err, ErrFailing), errors.Is(err, ErrMaxTurns), errors.Is(err, ErrRunTokens):
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
@@ -207,6 +218,11 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 			send(acp.StartToolCall(acp.ToolCallId(callID), t.Title,
 				acp.WithStartKind(t.Kind), acp.WithStartStatus(acp.ToolCallStatusPending), acp.WithStartRawInput(args)))
 		},
+		Thought: func(text string) { send(acp.UpdateAgentThoughtText(text)) },
+		Retry:   func(text string) { send(acp.UpdateAgentThoughtText("[" + text + "]")) },
+		ToolRun: func(callID string) {
+			send(acp.UpdateToolCall(acp.ToolCallId(callID), acp.WithUpdateStatus(acp.ToolCallStatusInProgress)))
+		},
 		ToolEnd: func(callID, output string, failed bool) {
 			status := acp.ToolCallStatusCompleted
 			if failed {
@@ -240,19 +256,8 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 	}
 }
 
-// Cancel is tracked here too, because the SDK forgets a prompt's cancel when
-// an earlier prompt of the same session ends after it was queued.
-func (a *acpAgent) Cancel(_ context.Context, p acp.CancelNotification) error {
-	s, err := a.session(p.SessionId)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cancel()
-	s.work, s.cancel = context.WithCancel(s.ctx)
-	return nil
-}
+// Cancel only gets here for an unknown session: readInput handles the others.
+func (a *acpAgent) Cancel(context.Context, acp.CancelNotification) error { return nil }
 
 func (a *acpAgent) CloseSession(_ context.Context, p acp.CloseSessionRequest) (acp.CloseSessionResponse, error) {
 	s, err := a.session(p.SessionId)

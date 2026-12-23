@@ -123,7 +123,7 @@ func TestPromptRunsToolsAndPrintsOnlyTheReply(t *testing.T) {
 	if err != nil || stdout != "all done\n" {
 		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
 	}
-	if want := "agenth: working (model fake)\nagenth: done (6 turns, 30 tokens)\n"; stderr != want {
+	if want := "agenth: working (model fake)\nagenth: model API: 503 Service Unavailable: busy; trying again in 1s\nagenth: done (6 turns, 30 tokens)\n"; stderr != want {
 		t.Errorf("stderr %q, want %q", stderr, want)
 	}
 	for _, want := range []string{"wrote 5 bytes", "path escapes", "hello key:.", "exit status 3", "Your last command failed", "Nobody can answer questions"} {
@@ -202,6 +202,7 @@ type parent struct {
 	answer     acp.PermissionOptionId
 	asked      []string
 	text       string
+	updates    []string // thoughts and tool states, in order
 	started    chan struct{}
 }
 
@@ -218,6 +219,12 @@ func (p *parent) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 	defer p.mu.Unlock()
 	if c := n.Update.AgentMessageChunk; c != nil {
 		p.text += c.Content.Text.Text
+	}
+	if c := n.Update.AgentThoughtChunk; c != nil {
+		p.updates = append(p.updates, c.Content.Text.Text)
+	}
+	if c := n.Update.ToolCallUpdate; c != nil && c.Status != nil {
+		p.updates = append(p.updates, string(*c.Status))
 	}
 	if n.Update.ToolCall != nil {
 		p.started <- struct{}{}

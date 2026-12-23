@@ -25,6 +25,8 @@ type LLM struct {
 	RunTokens int
 	// Params are more fields for the request body.
 	Params map[string]json.RawMessage
+
+	retry func(string) // hears why a request is made again
 }
 
 type message struct {
@@ -37,7 +39,8 @@ type message struct {
 	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	ReasoningDetails *json.RawMessage `json:"reasoning_details,omitempty"`
 
-	parts json.RawMessage // content that came as a list, such as Mistral's thinking and text
+	parts    json.RawMessage // content that came as a list, such as Mistral's thinking and text
+	thinking string          // from parts
 }
 
 type plainMessage message // without the methods below
@@ -56,7 +59,7 @@ func (m *message) UnmarshalJSON(data []byte) error {
 		}
 		return json.Unmarshal(in.Content, &m.Content)
 	}
-	var parts []struct{ Type, Text string }
+	var parts []part
 	if err := json.Unmarshal(in.Content, &parts); err != nil {
 		return err
 	}
@@ -65,9 +68,33 @@ func (m *message) UnmarshalJSON(data []byte) error {
 		if p.Type == "text" {
 			text += p.Text
 		}
+		var inner []part // Mistral's; Anthropic has a string
+		if json.Unmarshal(p.Thinking, &inner) != nil {
+			var s string
+			_ = json.Unmarshal(p.Thinking, &s)
+			m.thinking += s
+		}
+		for _, t := range inner {
+			m.thinking += t.Text
+		}
 	}
 	m.Content, m.parts = &text, in.Content
 	return nil
+}
+
+// part is a piece of a content list. A plain string is text.
+type part struct {
+	Type, Text string
+	Thinking   json.RawMessage
+}
+
+func (p *part) UnmarshalJSON(data []byte) error {
+	if bytes.HasPrefix(data, []byte(`"`)) {
+		p.Type = "text"
+		return json.Unmarshal(data, &p.Text)
+	}
+	type plain part
+	return json.Unmarshal(data, (*plain)(p))
 }
 
 // MarshalJSON sends a list back as it came.
@@ -171,10 +198,15 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		failed.PromptTokens += out.Usage.PromptTokens
 		failed.CompletionTokens += out.Usage.CompletionTokens
 		failed.TotalTokens += out.Usage.TotalTokens
+		wait = max(wait, retryDelay<<(attempt-1))
+		if l.retry != nil {
+			reason, _, _ := strings.Cut(err.Error(), ": {") // the body can hold account details
+			l.retry(fmt.Sprintf("%s; trying again in %s", reason[:min(len(reason), 200)], wait.Round(time.Second)))
+		}
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
-		case <-time.After(max(wait, retryDelay<<(attempt-1))):
+		case <-time.After(wait):
 		}
 	}
 }

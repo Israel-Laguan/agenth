@@ -24,7 +24,7 @@ const (
 	maxSame  = 3 // identical turns in a row before the run counts as stuck
 
 	// Turns that only repeat earlier ones, less those that do something new.
-	maxRepeats = 10
+	maxRepeats = 5
 
 	// Turns in a row in which every tool call failed. A successful call, such
 	// as an edit between two failing test runs, starts the count again.
@@ -110,7 +110,10 @@ type Tool struct {
 // Observer follows a run. The zero value ignores everything and allows every tool.
 type Observer struct {
 	Text      func(string)
+	Thought   func(string)
+	Retry     func(string) // the model API failed and is asked again
 	ToolStart func(id string, t Tool, args json.RawMessage)
+	ToolRun   func(id string) // it was allowed
 	ToolEnd   func(id, output string, failed bool)
 	Allow     func(ctx context.Context, id string, t Tool, args json.RawMessage) (bool, error)
 }
@@ -176,13 +179,21 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 			return nil, err
 		}
 	}
-	left := &groups{}
+	mark, reapAll, err := startReaper()
+	if err != nil {
+		_ = root.Close()
+		if box != nil {
+			_ = box.close()
+		}
+		return nil, err
+	}
+	left := &groups{mark: mark}
 	s := &Session{
 		llm:      llm,
 		root:     root,
 		tools:    builtinTools(root, dir, box, left),
 		messages: []message{{Role: "system", Content: &system}},
-		closers:  []func() error{left.kill, root.Close},
+		closers:  []func() error{root.Close, reapAll, left.kill},
 
 		requireChange: opts.RequireChange,
 	}
@@ -190,7 +201,7 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 		s.closers = append(s.closers, box.close)
 	}
 	for _, server := range opts.Servers {
-		if err := s.addMCP(ctx, dir, server); err != nil {
+		if err := s.addMCP(ctx, dir, mark, server); err != nil {
 			_ = s.Close()
 			return nil, err
 		}
@@ -201,7 +212,7 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 // Close stops the MCP servers and what commands left running, and removes the sandbox.
 func (s *Session) Close() error {
 	var errs []error
-	for _, c := range s.closers {
+	for _, c := range slices.Backward(s.closers) { // MCP servers get to end by themselves
 		errs = append(errs, c())
 	}
 	return errors.Join(errs...)
@@ -237,10 +248,10 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if s.shrink(s.llm.ContextTokens * bytesPerToken) {
 			clear(seen) // the model may need the removed results again
 		}
-		out, err := s.complete(ctx)
+		out, err := s.complete(ctx, obs)
 		for errors.Is(err, errTooLong) && s.shrink(s.size()/2) {
 			clear(seen)
-			out, err = s.complete(ctx)
+			out, err = s.complete(ctx, obs)
 		}
 		if err != nil {
 			return "", err
@@ -257,13 +268,20 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if reply.Content != nil {
 			text = *reply.Content
 		}
+		thought := ""
+		for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
+			if r != nil && strings.TrimSpace(thought) == "" {
+				thought = *r
+			}
+		}
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
 			reply.parts = nil // without text they are only thinking
-			for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
-				if r != nil && strings.TrimSpace(text) == "" && !out.Choices[0].cut() {
-					text = *r // where some models put their answer
-				}
+			if !out.Choices[0].cut() {
+				text, thought = thought, "" // where some models put their answer
 			}
+		}
+		if thought += reply.thinking; strings.TrimSpace(thought) != "" && obs.Thought != nil {
+			obs.Thought(thought)
 		}
 		if text != "" && obs.Text != nil {
 			obs.Text(text)
@@ -324,14 +342,14 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if edited { // so the same test run is not a repeat
 			clear(seen)
 		}
-		if key := duration.ReplaceAllString(last, ""); !seen[key] {
-			seen[key] = true
-			repeats = max(repeats-1, 0)
-		} else if repeats++; repeats == maxRepeats {
-			return "", ErrRepeating
-		}
 		if !allFailed {
 			failures = 0
+			if key := duration.ReplaceAllString(last, ""); !seen[key] {
+				seen[key] = true
+				repeats = max(repeats-1, 0)
+			} else if repeats++; repeats == maxRepeats {
+				return "", ErrRepeating
+			}
 			continue
 		}
 		switch failures++; failures {
@@ -369,8 +387,10 @@ func fingerprint(root *os.Root) string {
 }
 
 // complete asks the model once, and counts the tokens of failed tries too.
-func (s *Session) complete(ctx context.Context) (completion, error) {
-	out, err := s.llm.complete(ctx, s.messages, s.tools)
+func (s *Session) complete(ctx context.Context, obs Observer) (completion, error) {
+	llm := s.llm
+	llm.retry = obs.Retry
+	out, err := llm.complete(ctx, s.messages, s.tools)
 	for _, u := range []usage{out.failed, out.Usage} {
 		s.Tokens += u.TotalTokens
 		s.InputTokens += u.PromptTokens
@@ -434,6 +454,9 @@ func runTool(ctx context.Context, id string, t Tool, args json.RawMessage, obs O
 		if !ok {
 			return "", errNotAllowed
 		}
+	}
+	if obs.ToolRun != nil {
+		obs.ToolRun(id)
 	}
 	return t.Run(ctx, args)
 }

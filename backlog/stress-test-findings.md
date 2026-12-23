@@ -298,13 +298,16 @@ as an object and missing ids (11), N3, the rest of 11, N4.
 
 ## Fixed after the retest
 
-The same cases, 3 times each on the fake server, now pass for issues 2 to 9, N1 and N2, and for the rows of 10 and 11 not listed here.
+The same cases, 3 times each on the fake server, now pass for issues 2 to 11 and N1 to N3. The cancel race was run 90 times: every prompt was cancelled.
 
-- **Issue 1, partly:** a run also stops after 10 net repeats of earlier turns (durations are ignored), and `run_tokens` sets a budget, off by default.
-  The new line in the system prompt did not stop Flint: "question" ended by the repeat check at turn 30, "fix" ran to my limit of 40. With
-  durations ignored, a replay of that log stops at turn 38. In 39 other logged runs the check stops only one, a Flint run that was done. Flint needs a budget.
-- **Issue 5:** the parent is told in a last message. `| tail` still hides a failure; the tool's description now asks the model not to do that.
-- **Issue 10:** what a command leaves running lasts until the session ends, so that later commands can use a server. `setsid` and `kill -9` still leave
-  processes behind.
-- **Still open from 11:** the lost cancel, the 10 MB line and invalid JSON (all in the SDK), one bad MCP server refusing the session, and no restart of a dead one.
-  Also open: N4, no `in_progress` status, and silence during retries.
+- **Issue 1, partly:** a run also stops after 5 net repeats of earlier turns (durations are ignored), and `run_tokens` sets a budget, off by default.
+  The new line in the system prompt did not stop Flint. Replayed over 48 logs of real runs, the check stops three, all of them Flint repeating itself
+  after it was done, at turns 21, 25 and 31. That is still 15 to 20 turns late, so Flint needs a budget.
+- **Issue 5:** the parent is told in a last message. A failure before `| head`, `| tail`, `| tee` or `| cat` now counts, and 141 behind `head` does not.
+- **Issue 10:** what a command leaves running lasts until the session ends, so that later commands can use a server. A small bash process per session then
+  kills everything that carries the session's mark in its environment, also after `kill -9`. Missed: a process that left its group and cleared its environment.
+- **Issue 11:** agenth reads the parent's messages before the SDK does. That fixes the lost cancel, long lines (refused, and the connection stays) and invalid
+  JSON (answered with `id: null`). A dead MCP server is started again at the next call.
+- **Not changed, on purpose:** an MCP server that does not start still refuses the session, as a task without its tools would fail later and less clearly.
+  In N4, thinking that comes as a list is still not taken as the answer, but it is shown. A list of plain strings now works, an object as `text` does not.
+- **New:** `in_progress`, thinking and retries reach the parent. agentd itself was not run with this version.

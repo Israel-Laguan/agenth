@@ -153,7 +153,7 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	}
 	llm, got := model(t, alternating...)
 	s, _ := session(t, llm)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 13 {
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 8 {
 		t.Errorf("err %v after %d requests", err, len(*got))
 	}
 	llm, got = model(t, alternating...)
@@ -261,7 +261,7 @@ func TestCutThinkingIsNoAnswer(t *testing.T) {
 
 // A server lasts for the session, so that later commands can use it.
 func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
-	for _, command := range []string{"sleep 60 & echo $!", "sleep 60 >/dev/null 2>&1 & echo $!"} {
+	for _, command := range []string{"sleep 60 & echo $!", "sleep 60 >/dev/null 2>&1 & echo $!", "setsid sleep 60 & echo $!"} {
 		llm, _ := model(t, bashOf(command))
 		s, _ := session(t, llm)
 		out := ""
@@ -289,7 +289,7 @@ func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
 
 func alive(pid string) bool {
 	state, err := os.ReadFile("/proc/" + pid + "/stat")
-	return err == nil && !strings.Contains(string(state), ") Z ")
+	return err == nil && !strings.Contains(string(state), ") Z ") && !strings.Contains(string(state), ") X ")
 }
 
 func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
@@ -297,7 +297,7 @@ func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(500*time.Millisecond, cancel)
 	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "sleep 60 & echo $! > pid; wait"}}
-	if err := s.addMCP(ctx, dir, acp.McpServer{Stdio: server}); err == nil {
+	if err := s.addMCP(ctx, dir, "", acp.McpServer{Stdio: server}); err == nil {
 		t.Fatal("connected")
 	}
 	pid, err := os.ReadFile(filepath.Join(dir, "pid"))
@@ -306,5 +306,66 @@ func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
 	}
 	if err != nil || alive(strings.TrimSpace(string(pid))) {
 		t.Errorf("the child of the server is alive, %v", err)
+	}
+}
+
+func TestPipesDoNotHideFailures(t *testing.T) {
+	for command, failed := range map[string]bool{
+		"false | tail -5":                    true,
+		"(echo a; exit 3) 2>&1 |& cat":       true,
+		"set -eu; true && false | tee out":   true,
+		"echo x | tail nope":                 true,
+		"yes | head -1":                      false, // stopped by head
+		"true | tail":                        false,
+		"false | tail; echo ok":              false,
+		"false | tail || true":               false,
+		"grep nope /dev/null | wc -l":        false,
+		"cat <<E\nfalse | tail\nE":           false,
+		"echo 'a | tail \\'":                 false,
+		"exit 0; false | tail":               false,
+		"for i in 1; do echo a | tail; done": false,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": command})
+		if out, err := runBash(context.Background(), t.TempDir(), nil, &groups{}, raw); (err != nil) != failed {
+			t.Errorf("%s: %q, %v", command, out, err)
+		}
+	}
+}
+
+// The first call to a dead server says so. The next one starts it again.
+func TestMCPServerIsStartedAgain(t *testing.T) {
+	s, dir := session(t, LLM{})
+	script := `echo start >> starts
+while read -r line; do
+	id=$(sed -n 's/.*"id":\([0-9]*\).*/\1/p' <<< "$line")
+	case $line in
+	*'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"m","version":"1"}}' ;;
+	*'"tools/list"'*) r='{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}' ;;
+	*die*) echo call >> calls; exit 1 ;;
+	*'"tools/call"'*) r='{"content":[{"type":"text","text":"hi"}]}' ;;
+	*) continue ;;
+	esac
+	echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
+done`
+	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Stdio: &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", script}}}); err != nil {
+		t.Fatal(err)
+	}
+	run := s.tools[len(s.tools)-1].Run
+	for i, c := range []struct{ args, out string }{{`{"a":1}`, "hi\n"}, {`{"a":"die"}`, ""}, {`{"a":1}`, "hi\n"}, {`{"a":1}`, "hi\n"}} {
+		if out, err := run(context.Background(), json.RawMessage(c.args)); out != c.out || (err == nil) != (c.out != "") {
+			t.Errorf("call %d: %q, %v", i, out, err)
+		}
+	}
+	starts, _ := os.ReadFile(filepath.Join(dir, "starts"))
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	if string(starts) != "start\nstart\n" || string(calls) != "call\n" {
+		t.Errorf("started %q, deadly calls %q", starts, calls)
+	}
+}
+
+func TestContentParts(t *testing.T) {
+	var m message
+	if err := json.Unmarshal([]byte(`{"content":["a",{"type":"thinking","thinking":[{"type":"text","text":"b"}]},{"type":"thinking","thinking":"c"},{"type":"text","text":"d"}]}`), &m); err != nil || *m.Content != "ad" || m.thinking != "bc" {
+		t.Errorf("%v, %+v", err, m)
 	}
 }

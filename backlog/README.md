@@ -33,7 +33,7 @@ agenth is usable without these. They make it convenient.
 
 | Item | Priority |
 | --- | --- |
-| Run log, on stderr: each model call (time, tokens, retries and why) and each tool with its result. With `-p` a bad run cannot be diagnosed, and under agentd a minute of rate-limit retries shows nothing at all. Known key formats should be redacted. | P1 |
+| Run log, on stderr: each model call (time, tokens) and each tool with its result. With `-p` a bad run cannot be diagnosed. Retries are shown already. Known key formats should be redacted. | P1 |
 | Send a tool's output as ACP `rawOutput` too. agentd's timeline shows only that field, so it says `failed` without the reason. | P2 |
 | Report the tokens a run used before it failed. An ACP error carries no usage, so agentd records 0. | P2 |
 | Give up on a silent model sooner. A request may take 10 minutes, which is also agentd's default task deadline, so the run is killed before agenth can retry or say why. | P2 |
@@ -42,8 +42,6 @@ agenth is usable without these. They make it convenient.
 | At the turn limit, one last turn without tools, so the work done is summarized. | P2 |
 | Try a real local model through agentd. Only a fake model server was used so far. | P2 |
 | Network allowlist for the sandbox: reach only named hosts, instead of all with `-net`. agentd's `internal/sandbox/egress` can be adapted. | P3 |
-| Stop processes that left their group (`setsid`) or outlive a `kill -9`: run commands over ACP in a PID namespace or cgroup. | P3 |
-| Report in the ACP SDK: a cancel right behind its prompt is lost, a line over 10 MB ends the connection without a reason, invalid JSON gets no answer. | P3 |
 | Summarize old turns (decisions, files changed, work left, errors), and shrink large old tool arguments. Only old tool results are dropped today. | P3 |
 | Load MCP tool schemas on demand (agentd T-064). Every schema goes out with every request, which matters with many tools. | P3 |
 | Warn about unknown `AGENTH_` variables. A misspelled `AGENTH_CONTEXT_TOKENS` is ignored in silence, while a misspelled profile field is an error. | P3 |

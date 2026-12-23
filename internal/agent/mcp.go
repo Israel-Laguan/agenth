@@ -64,19 +64,27 @@ func LoadMCPConfig(path string) ([]acp.McpServer, error) {
 	return out, nil
 }
 
-// addMCP connects one server and adds its tools to the session.
-func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) error {
-	var name string
+// mcpServer is a connection that can be made again.
+type mcpServer struct {
+	config    acp.McpServer
+	dir, mark string
+	name      string
+	conn      *mcp.ClientSession
+	stop      func() // ends the server and what it started
+	stderr    tailBuffer
+}
+
+func (m *mcpServer) connect(ctx context.Context) error {
 	var transport mcp.Transport
-	var stderr tailBuffer
-	stop := func() {} // ends the server and what it started
+	stop := func() {}
 	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
 	switch {
-	case server.Stdio != nil:
-		name = server.Stdio.Name
+	case m.config.Stdio != nil:
+		server := m.config.Stdio
+		m.name = server.Name
 		life, kill := context.WithCancel(context.Background())
-		cmd := exec.CommandContext(life, server.Stdio.Command, server.Stdio.Args...)
+		cmd := exec.CommandContext(life, server.Command, server.Args...)
 		// Own process group, so what the server started ends with it.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -88,17 +96,18 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 			}
 		}
 		defer context.AfterFunc(ctx, kill)()
-		cmd.Dir = dir
-		cmd.Env = childEnv()
-		for _, e := range server.Stdio.Env {
+		cmd.Dir = m.dir
+		cmd.Env = append(childEnv(), m.mark)
+		for _, e := range server.Env {
 			cmd.Env = append(cmd.Env, e.Name+"="+e.Value)
 		}
-		cmd.Stderr = &stderr
+		cmd.Stderr = &m.stderr
 		transport = &mcp.CommandTransport{Command: cmd}
-	case server.Http != nil:
-		name = server.Http.Name
-		client := &http.Client{Transport: headerTransport(server.Http.Headers)}
-		transport = &mcp.StreamableClientTransport{Endpoint: server.Http.Url, HTTPClient: client}
+	case m.config.Http != nil:
+		server := m.config.Http
+		m.name = server.Name
+		client := &http.Client{Transport: headerTransport(server.Headers)}
+		transport = &mcp.StreamableClientTransport{Endpoint: server.Url, HTTPClient: client}
 	default:
 		return errors.New("unsupported MCP transport: use stdio or http")
 	}
@@ -110,32 +119,60 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 	}
 	if err != nil {
 		stop()
-		return fmt.Errorf("MCP server %q: %w %s", name, err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("MCP server %q: %w %s", m.name, err, strings.TrimSpace(m.stderr.String()))
 	}
-	s.closers = append(s.closers, func() error {
-		defer stop()
-		return conn.Close()
-	})
-	for t, err := range conn.Tools(ctx, nil) {
+	m.conn, m.stop = conn, stop
+	return nil
+}
+
+func (m *mcpServer) close() error {
+	defer func() { m.stop = func() {} }() // its process number may be used again
+	defer m.stop()
+	return m.conn.Close()
+}
+
+// call restarts a server that has ended, but only repeats a call that never
+// reached it, as another may have done its work already.
+func (m *mcpServer) call(ctx context.Context, tool string, args json.RawMessage) (string, error) {
+	out, err := callMCP(ctx, m.conn, tool, args)
+	if ctx.Err() == nil && (errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing)) {
+		_ = m.close()
+		if err := m.connect(ctx); err != nil {
+			return "", fmt.Errorf("it ended, and starting it again failed: %w", err)
+		}
+		out, err = callMCP(ctx, m.conn, tool, args)
+	}
+	if log := strings.TrimSpace(m.stderr.String()); log != "" && errors.Is(err, errNoResult) {
+		err = fmt.Errorf("%w; its last messages: %s", err, log[max(0, len(log)-500):])
+	}
+	return out, err
+}
+
+// addMCP connects one server and adds its tools to the session.
+func (s *Session) addMCP(ctx context.Context, dir, mark string, server acp.McpServer) error {
+	m := &mcpServer{config: server, dir: dir, mark: mark}
+	if err := m.connect(ctx); err != nil {
+		return err
+	}
+	s.closers = append(s.closers, m.close)
+	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+	defer cancel()
+	for t, err := range m.conn.Tools(ctx, nil) {
 		if err != nil {
-			return fmt.Errorf("MCP server %q: list tools: %w", name, err)
+			return fmt.Errorf("MCP server %q: list tools: %w", m.name, err)
 		}
 		tool := Tool{
-			Name:        toolName(name, t.Name),
-			Title:       name + "__" + t.Name,
+			Name:        toolName(m.name, t.Name),
+			Title:       m.name + "__" + t.Name,
 			Description: t.Description,
 			Schema:      t.InputSchema,
 			Kind:        acp.ToolKindOther,
 			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
-				out, err := callMCP(ctx, conn, t.Name, args)
-				if log := strings.TrimSpace(stderr.String()); log != "" && errors.Is(err, errNoResult) {
-					err = fmt.Errorf("%w; its last messages: %s", err, log[max(0, len(log)-500):])
-				}
-				return out, err
+				return m.call(ctx, t.Name, args)
 			},
 		}
 		if slices.ContainsFunc(s.tools, func(have Tool) bool { return have.Name == tool.Name }) {
-			return fmt.Errorf("MCP server %q: duplicate tool name %q", name, tool.Name)
+			return fmt.Errorf("MCP server %q: duplicate tool name %q", m.name, tool.Name)
 		}
 		s.tools = append(s.tools, tool)
 	}

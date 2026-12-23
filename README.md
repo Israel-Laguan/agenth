@@ -188,14 +188,17 @@ projects share these routes. The other fields are in agentd's
 - **Tools:** `bash`, `read_file`, `write_file`, `edit_file`, plus those of the MCP servers.
 - **MCP:** stdio and streamable HTTP servers, from `-mcp file.json` (the usual
   `{"mcpServers": {...}}` format) or from the ACP parent in `session/new`.
-- **ACP:** the parent sends prompts, gets the text and tool calls as updates,
-  and can cancel. A prompt sent while another runs waits for it. The parent is
+- **ACP:** the parent sends prompts, gets the text, thinking and tool calls as
+  updates, and can cancel. A prompt sent while another runs waits for it. The parent is
   asked before every tool except `read_file`. Each prompt reports its token
   usage, if the model API does.
 - **Limits:** a run stops after 100 turns, when the same calls give the same
   results 3 times in a row, when it keeps going back to earlier calls that give the
   same results, or when every tool call fails for 10 turns in a row (the model is
   warned after 5). An MCP call may take 5 minutes.
+- **MCP failures:** a server that does not start ends the session, so that a task never
+  runs without its tools. One that ends later is started again at the next call. The
+  call it ended in is not repeated, as it may have done its work.
 - **Token budget:** `run_tokens` in the profile, or `AGENTH_RUN_TOKENS`, stops a run
   before the next request once it has used that many tokens, input included. There
   is no limit by default, and no effect if the API reports no usage.
@@ -207,18 +210,21 @@ projects share these routes. The other fields are in agentd's
 - **Cut replies:** if a reply reaches the output token limit, none of its tool
   calls run, as one could hold half a file. The model is told to make smaller calls.
 - **Broken replies:** a reply that holds an error, or is not JSON at all, is tried again,
-  like a server error. One that a content filter stopped ends the run (`refusal` over
-  ACP), and the session forgets that prompt. Files it changed stay changed, and the
-  model is told so in the next prompt.
+  like a server error. Each retry is shown on stderr, and over ACP as a thought. A reply
+  that a content filter stopped ends the run (`refusal` over ACP), and the session
+  forgets that prompt. Files it changed stay changed, and the model is told so in the
+  next prompt.
 - **Thinking:** a model's thinking is sent back with the history, as some APIs
   require. It counts towards the context.
 - **Failed commands:** if the last command failed when the model says it is done,
   it is sent back once to fix that or explain it. If the last command still
   failed after that, the reply is printed but the exit code is 1. Over ACP, a last
-  message says so.
+  message says so. A command that ends in a pipe to `head`, `tail`, `tee` or `cat`
+  counts as failed if an earlier part of that pipe did.
 - **Background commands:** over ACP and with `-no-sandbox`, what a command leaves running
-  is stopped when the session ends, unless it left its process group, as with
-  `setsid`, or agenth was killed with `kill -9`. In the sandbox it ends with the command.
+  is stopped when the session ends, even if it used `setsid` or agenth was killed with
+  `kill -9`. Only a process that also cleared its environment is missed, and on macOS
+  one that left its process group. In the sandbox it ends with the command.
 - **Nothing done:** an empty answer is a failure. With `-require-change`, so is a
   run after which no file in the working directory has changed (`.git` does not
   count, but files that commands generate do).
