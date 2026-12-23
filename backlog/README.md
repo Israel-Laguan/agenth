@@ -23,14 +23,20 @@ agenth is usable without these. They make it convenient.
 | --- | --- |
 | Download a pinned agenth version and check its checksum. | Today you install it yourself. |
 | Choose the agent by project. | Routes know the stage and whether files change, not the project. |
-| Accept `report_outcome` without `result`, or make the tool's schema require it. | Models leave it out, as it is marked optional, and the report is refused. One correct run most likely failed on this. |
+| Count attempts that hit the task deadline (agentd B-126, fix in Israel-Laguan/agentd#209). | A model that hangs is retried forever. |
+| Wait out rate limits and outages (agentd B-127, B-128). | A long rate limit, or half a minute of provider errors, ends the task. Free models hit this often. |
+| Accept `report_outcome` without `result`, or make the tool's schema require it (agentd B-129, fix in Israel-Laguan/agentd#209). | Models leave it out, as it is marked optional, and the report is refused. One correct run most likely failed on this. |
+| Log how each attempt ended (agentd T-090). | The daemon's log does not say that a task failed. |
 | Fix the links to agenth's old `docs/`, and the README's "unmaintained harness". | Those files are only in agenth's history now. |
 
 ## Next in agenth
 
 | Item | Priority |
 | --- | --- |
-| Run log: which tools ran, with what result. With `-p` a bad run cannot be diagnosed. Known key formats should be redacted. | P2 |
+| Run log, on stderr: each model call (time, tokens, retries and why) and each tool with its result. With `-p` a bad run cannot be diagnosed, and under agentd a minute of rate-limit retries shows nothing at all. Known key formats should be redacted. | P1 |
+| Send a tool's output as ACP `rawOutput` too. agentd's timeline shows only that field, so it says `failed` without the reason. | P2 |
+| Report the tokens a run used before it failed. An ACP error carries no usage, so agentd records 0. | P2 |
+| Give up on a silent model sooner. A request may take 10 minutes, which is also agentd's default task deadline, so the run is killed before agenth can retry or say why. | P2 |
 | Memory and process limits for commands. agentd's old worker used one `ulimit` line. | P2 |
 | Token and time budget per run. Tokens are counted, but never stop a run. | P2 |
 | At the turn limit, one last turn without tools, so the work done is summarized. | P2 |
@@ -39,6 +45,8 @@ agenth is usable without these. They make it convenient.
 | Network allowlist for the sandbox: reach only named hosts, instead of all with `-net`. agentd's `internal/sandbox/egress` can be adapted. | P3 |
 | Summarize old turns (decisions, files changed, work left, errors), and shrink large old tool arguments. Only old tool results are dropped today. | P3 |
 | Load MCP tool schemas on demand (agentd T-064). Every schema goes out with every request, which matters with many tools. | P3 |
+| Warn about unknown `AGENTH_` variables. A misspelled `AGENTH_CONTEXT_TOKENS` is ignored in silence, while a misspelled profile field is an error. | P3 |
+| Show only the message of a model API error. The whole body is passed on, and OpenRouter's holds the account's user id, which ends up in agentd's task comments. | P3 |
 | Sandbox on macOS, and optionally for ACP sessions. | P3 |
 
 ## Not planned
