@@ -77,6 +77,42 @@ it holds keys) and pick one with `agenth -profile strong -p "..."`:
 A profile with a key needs a `base_url`. `-model` overrides the profile's model. The model settings in the environment
 are ignored with `-profile`, so a key never goes to another profile's URL.
 
+### Settings per model
+
+`params` holds more fields for the request, such as output limits and thinking.
+They differ between APIs, so agenth sends them as they are. `models` gives one
+model its own settings, under its id or under a name you choose:
+
+```json
+{
+  "profiles": {
+    "openrouter": {
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "your-key",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "context_tokens": 200000,
+      "params": { "max_tokens": 16000 },
+      "models": {
+        "quick": {
+          "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+          "params": { "max_tokens": 16000, "reasoning": { "enabled": false } }
+        }
+      }
+    }
+  }
+}
+```
+
+`agenth -profile openrouter -model quick` uses the same model without thinking.
+
+- The `params` and `context_tokens` of an entry replace the profile's. They are
+  never merged, so repeat what you want to keep. `"params": {}` means none.
+- A model that is not listed gets the profile's settings.
+- `model`, `messages`, `tools`, `stream` and `n` cannot be in `params`.
+- Many APIs ignore a misspelled field in `params` without an error. agenth prints
+  the params in use when it starts, so check them there.
+- Thinking usually counts towards the output limit, so leave room for it.
+
 ## Use it from agentd
 
 1. Put `agenth` on the `PATH` agentd runs with, or set the agent's `executable`.
@@ -126,6 +162,21 @@ env:
 tools: { content_fields: [new] }
 ```
 
+To give a local model `params`, let agentd write a profile instead of using `env`:
+
+```yaml
+args: [-profile, local]
+files:
+  - path: .agenth/config.json
+    json:
+      profiles:
+        local:
+          base_url: "{{model_url}}/v1"
+          model: "{{model}}"
+          context_tokens: 30000
+          params: { max_tokens: 4096 }
+```
+
 agentd picks an agent by stage and by whether the task changes files, so all its
 projects share these routes. The other fields are in agentd's
 [adapter guide](https://github.com/Israel-Laguan/agentd/blob/main/docs/acp-adapters.md).
@@ -146,6 +197,10 @@ projects share these routes. The other fields are in agentd's
 - **Context:** old tool results are dropped once the history passes about
   `context_tokens` in the profile, or `AGENTH_CONTEXT_TOKENS` (default 100000).
   Set it below your model's context size.
+- **Cut replies:** if a reply reaches the output token limit, none of its tool
+  calls run, as one could hold half a file. The model is told to make smaller calls.
+- **Thinking:** a model's thinking is sent back with the history, as some APIs
+  require. It counts towards the context.
 - **Failed commands:** if the last command failed when the model says it is done,
   it is sent back once to fix that or explain it. If the last command still
   failed after that, the reply is printed but the exit code is 1.

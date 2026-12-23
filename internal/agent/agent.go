@@ -65,6 +65,9 @@ const emptyAnswer = `Your reply was empty. Continue the task, or if it is done, 
 const nothingChanged = `No file in the working directory has changed, but this task needs a change. ` +
 	`Make it now, or say why it cannot be made. Then reply with the full summary of the result.`
 
+const cutCall = `error: your reply was cut at its output token limit, so none of its tool calls ran. ` +
+	`Make smaller calls, for example write a long file in several parts.`
+
 const keepsFailing = "\n\n[Every tool call has failed for several turns. Stop and find the cause, then try a different approach.]"
 
 var errNotAllowed = errors.New("permission denied")
@@ -203,14 +206,18 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		s.Tokens += out.Usage.TotalTokens
 		s.InputTokens += out.Usage.PromptTokens
 		s.OutputTokens += out.Usage.CompletionTokens
-		reply := out.Choices[0].Message.message
+		reply := out.Choices[0].Message
 		reply.Role = "assistant"
 		text := ""
 		if reply.Content != nil {
 			text = *reply.Content
 		}
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
-			text = out.Choices[0].Message.ReasoningContent // where some models put their answer
+			for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
+				if r != nil && strings.TrimSpace(text) == "" {
+					text = *r // where some models put their answer
+				}
+			}
 		}
 		if text != "" && obs.Text != nil {
 			obs.Text(text)
@@ -243,8 +250,12 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		// history with unanswered calls, and the session may go on.
 		var turn strings.Builder
 		allFailed := true
+		cut := s.llm.cut(out)
 		for i, call := range reply.ToolCalls {
-			result, failed := s.call(ctx, call, obs)
+			result, failed := cutCall, true
+			if !cut {
+				result, failed = s.call(ctx, call, obs)
+			}
 			allFailed = allFailed && failed
 			if !json.Valid([]byte(call.Function.Arguments)) {
 				reply.ToolCalls[i].Function.Arguments = "{}" // some APIs reject bad JSON in history

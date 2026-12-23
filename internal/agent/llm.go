@@ -19,6 +19,8 @@ type LLM struct {
 	Model   string
 	// ContextTokens is roughly how much history to send; 0 means no limit.
 	ContextTokens int
+	// Params are more fields for the request body.
+	Params map[string]json.RawMessage
 }
 
 type message struct {
@@ -26,6 +28,10 @@ type message struct {
 	Content    *string    `json:"content"`
 	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+	// Thinking goes back as it came: some APIs refuse a tool's result without it.
+	Reasoning        *string          `json:"reasoning,omitempty"`
+	ReasoningContent *string          `json:"reasoning_content,omitempty"`
+	ReasoningDetails *json.RawMessage `json:"reasoning_details,omitempty"`
 }
 
 type toolCall struct {
@@ -35,15 +41,14 @@ type toolCall struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`
+	ExtraContent *json.RawMessage `json:"extra_content,omitempty"` // Gemini's thought signature
 }
 
 type completion struct {
 	Choices []struct {
-		Message struct {
-			message
-			ReasoningContent string `json:"reasoning_content"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
+		Message            message `json:"message"`
+		FinishReason       string  `json:"finish_reason"`
+		NativeFinishReason string  `json:"native_finish_reason"` // OpenRouter's, from the provider
 	} `json:"choices"`
 	Usage struct {
 		PromptTokens     int `json:"prompt_tokens"`
@@ -67,6 +72,9 @@ var (
 
 func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (completion, error) {
 	req := map[string]any{"model": l.Model, "messages": messages}
+	for k, v := range l.Params {
+		req[k] = v
+	}
 	if len(tools) > 0 {
 		req["tools"] = toolDefs(tools)
 	}
@@ -88,6 +96,21 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		case <-time.After(max(wait, retryDelay<<(attempt-1))):
 		}
 	}
+}
+
+// cut reports whether a reply with tool calls was cut at its token limit. Some
+// APIs then still say "tool_calls", and even close the JSON of half a call.
+func (l LLM) cut(out completion) bool {
+	if c := out.Choices[0]; c.FinishReason == "length" || c.NativeFinishReason == "length" {
+		return true
+	}
+	for _, name := range []string{"max_tokens", "max_completion_tokens"} {
+		var limit float64
+		if json.Unmarshal(l.Params[name], &limit) == nil && limit > 0 && float64(out.Usage.CompletionTokens) >= limit {
+			return true
+		}
+	}
+	return false
 }
 
 func toolDefs(tools []Tool) []any {

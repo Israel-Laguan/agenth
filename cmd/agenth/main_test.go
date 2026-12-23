@@ -721,6 +721,125 @@ func TestProfiles(t *testing.T) {
 	}
 }
 
+func TestModelSettings(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	m := newModel(t)
+	run := func(profile, model string) (string, error) {
+		m.mu.Lock()
+		m.replies = []string{say("ok")}
+		m.mu.Unlock()
+		cmd := agenth(m, "-profile", profile, "-model", model, "-no-sandbox", "-p", "x", "-C", t.TempDir())
+		cmd.Env = append(cmd.Env, "HOME="+home)
+		_, stderr, err := output(cmd)
+		return stderr, err
+	}
+	bad := ""
+	for _, f := range []string{"model", "messages", "tools", "stream", "n"} {
+		bad += fmt.Sprintf(`, "bad-%s": {"model": "m", "models": {"other": {"params": {%q: 1}}}}`, f, f)
+	}
+	writeProfiles(t, home, fmt.Sprintf(`{"profiles": {"p": {
+		"base_url": %q, "api_key": "test-key", "model": "org/big:free",
+		"params": {"max_tokens": 900, "top_p": 0.5},
+		"models": {
+			"listed": {"params": {"reasoning": {"effort": "low"}}},
+			"quick": {"model": "org/big:free", "params": {"reasoning": {"enabled": false}}},
+			"plain": {"params": {}},
+			"size-only": {"context_tokens": 5000}}},
+		"bad-size": {"model": "m", "models": {"other": {"context_tokens": -1}}}%s}}`, m.URL, bad))
+	const own = `"max_tokens":900`
+	for _, c := range []struct {
+		name, model, params string
+		note                bool
+	}{
+		{"", "org/big:free", own, false},
+		{"listed", "listed", `"reasoning":{"effort":"low"}`, false},
+		{"quick", "org/big:free", `"reasoning":{"enabled":false}`, false},
+		{"plain", "plain", "", false},
+		{"size-only", "size-only", own, false},
+		{"unlisted", "unlisted", own, true},
+	} {
+		stderr, err := run("p", c.name)
+		if err != nil {
+			t.Fatalf("%q: %v, stderr %q", c.name, err, stderr)
+		}
+		req := m.last()
+		if !strings.Contains(req, `"model":"`+c.model+`"`) || !strings.Contains(req, c.params) || !strings.Contains(stderr, c.params) {
+			t.Errorf("%q: stderr %q, request %s", c.name, stderr, req)
+		}
+		if strings.Contains(req, own) != (c.params == own) { // replaced, not merged
+			t.Errorf("%q: wrong use of the profile's params: %s", c.name, req)
+		}
+		if strings.Contains(stderr, "does not list") != c.note {
+			t.Errorf("%q: stderr %q, want a note: %v", c.name, stderr, c.note)
+		}
+	}
+	sent := m.count()
+	for _, f := range []string{"model", "messages", "tools", "stream", "n"} {
+		if stderr, err := run("bad-"+f, ""); err == nil || !strings.Contains(stderr, `params cannot set "`+f+`"`) {
+			t.Errorf("%s in params: stderr %q, err %v", f, stderr, err)
+		}
+	}
+	if stderr, err := run("bad-size", ""); err == nil || !strings.Contains(stderr, "positive number") {
+		t.Errorf("bad size: stderr %q, err %v", stderr, err)
+	}
+	writeProfiles(t, home, `{"profiles": {"p": {"model": "m", "models": {"m": {"parms": {}}}}}}`)
+	if stderr, err := run("p", ""); err == nil || !strings.Contains(stderr, "parms") {
+		t.Errorf("misspelled field: stderr %q, err %v", stderr, err)
+	}
+	if m.count() != sent {
+		t.Error("a request was sent with a bad config")
+	}
+}
+
+// A cut call can be valid JSON with half a file in it.
+func TestCutToolCallsDoNotRun(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	write := use("write_file", map[string]any{"path": "a.txt", "content": "half"})
+	for name, c := range map[string]struct {
+		reply, params string
+		runs          bool
+	}{
+		"finish reason":   {write + `,"finish_reason":"length"`, `{}`, false},
+		"native reason":   {write + `,"finish_reason":"tool_calls","native_finish_reason":"length"`, `{}`, false},
+		"limit reached":   {write + `,"finish_reason":"tool_calls"`, `{"max_tokens": 2}`, false}, // the fake model reports 2
+		"new limit name":  {write, `{"max_completion_tokens": 2}`, false},
+		"below the limit": {write + `,"finish_reason":"tool_calls"`, `{"max_tokens": 3}`, true},
+		"no limit":        {write, `{"max_tokens": null}`, true},
+	} {
+		m := newModel(t, c.reply, say("ok"))
+		writeProfiles(t, home, fmt.Sprintf(`{"profiles": {"p": {"base_url": %q, "api_key": "test-key", "model": "m", "params": %s}}}`, m.URL, c.params))
+		dir := t.TempDir()
+		cmd := agenth(m, "-profile", "p", "-no-sandbox", "-p", "x", "-C", dir)
+		cmd.Env = append(cmd.Env, "HOME="+home)
+		if _, stderr, err := output(cmd); err != nil {
+			t.Fatalf("%s: %v, stderr %q", name, err, stderr)
+		}
+		_, err := os.Stat(filepath.Join(dir, "a.txt"))
+		if (err == nil) != c.runs || strings.Contains(m.last(), "reply was cut") == c.runs {
+			t.Errorf("%s: file: %v, request %s", name, err, m.last())
+		}
+	}
+}
+
+func TestThinkingIsSentBack(t *testing.T) {
+	t.Parallel()
+	call := `"tool_calls":[{"id":"c1","type":"function","extra_content":{"google":{"thought_signature":"sig"}},"function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]`
+	m := newModel(t,
+		`{"content":null,"reasoning":"why","reasoning_content":"","reasoning_details":[{"type":"x","data":"abc"}],`+call+`}`,
+		`{"content":"","reasoning":"the answer","reasoning_details":null}`)
+	stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+	if err != nil || stdout != "the answer\n" {
+		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
+	}
+	for _, want := range []string{`"reasoning":"why"`, `"reasoning_content":""`, `"reasoning_details":[{"type":"x","data":"abc"}]`, `"extra_content":{"google":{"thought_signature":"sig"}}`} {
+		if !strings.Contains(m.last(), want) {
+			t.Errorf("request lacks %s: %s", want, m.last())
+		}
+	}
+}
+
 func TestSandboxHidesProfiles(t *testing.T) {
 	t.Parallel()
 	if out, err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/", "/", "true").CombinedOutput(); err != nil {
