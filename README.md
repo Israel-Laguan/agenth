@@ -199,6 +199,9 @@ projects share these routes. The other fields are in agentd's
   Set it below your model's context size.
 - **Cut replies:** if a reply reaches the output token limit, none of its tool
   calls run, as one could hold half a file. The model is told to make smaller calls.
+- **Broken replies:** a reply that ends with the finish reason `error` is tried again,
+  like a server error. One that a content filter stopped ends the run (`refusal` over
+  ACP), and the session forgets that prompt.
 - **Thinking:** a model's thinking is sent back with the history, as some APIs
   require. It counts towards the context.
 - **Failed commands:** if the last command failed when the model says it is done,

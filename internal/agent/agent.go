@@ -45,6 +45,8 @@ var (
 	ErrNoChange = errors.New("no file was changed")
 	// ErrMaxTokens means the model's reply was cut at its output token limit.
 	ErrMaxTokens = errors.New("model reply was cut at its token limit")
+	// ErrRefused means the API's content filter stopped the reply. The session forgets the prompt.
+	ErrRefused = errors.New("the model API's content filter stopped the reply")
 )
 
 // Version is set by the release build.
@@ -61,6 +63,9 @@ const commandFailed = `Your last command failed, so the work is not verified. ` 
 	`Then reply with the full summary of the result.`
 
 const emptyAnswer = `Your reply was empty. Continue the task, or if it is done, reply with a short summary of the result.`
+
+// emptyReply stands in for an empty reply in the history, as some APIs reject one.
+const emptyReply = "(empty reply)"
 
 const nothingChanged = `No file in the working directory has changed, but this task needs a change. ` +
 	`Make it now, or say why it cannot be made. Then reply with the full summary of the result.`
@@ -183,6 +188,7 @@ func (s *Session) Close() error {
 // Run works on prompt until the model stops calling tools, and returns its last reply.
 // The reply can come with an error that says why the work does not count as done.
 func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string, error) {
+	start := len(s.messages)
 	s.messages = append(s.messages, message{Role: "user", Content: &prompt})
 	var last string // the previous turn's calls and results
 	same := 1
@@ -213,6 +219,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			text = *reply.Content
 		}
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
+			reply.parts = nil // without text they are only thinking
 			for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
 				if r != nil && strings.TrimSpace(text) == "" {
 					text = *r // where some models put their answer
@@ -222,10 +229,18 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if text != "" && obs.Text != nil {
 			obs.Text(text)
 		}
+		if out.Choices[0].FinishReason == "content_filter" {
+			s.messages = s.messages[:start] // ACP asks for this, and the filter would stop it again
+			return text, ErrRefused
+		}
 		if len(reply.ToolCalls) == 0 {
 			reply.Content = &text
+			if strings.TrimSpace(text) == "" {
+				stored := emptyReply
+				reply.Content = &stored
+			}
 			s.messages = append(s.messages, reply)
-			if out.Choices[0].FinishReason == "length" {
+			if out.Choices[0].cut() {
 				return text, ErrMaxTokens
 			}
 			var reminder string

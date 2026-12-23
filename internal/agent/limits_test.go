@@ -56,6 +56,32 @@ func TestModelRetries(t *testing.T) {
 	}
 }
 
+func TestErrorInsideReplyIsRetried(t *testing.T) {
+	defer func(d time.Duration) { retryDelay = d }(retryDelay)
+	retryDelay = time.Millisecond
+	for name, c := range map[string]struct {
+		failures, requests int
+		err                string
+	}{
+		"clears": {3, 4, ""},
+		"stays":  {99, 4, "Network connection lost"},
+	} {
+		requests := 0
+		web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reply := `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`
+			if requests++; requests <= c.failures {
+				reply = `{"choices":[{"message":{"content":"ha"},"finish_reason":"error","error":{"code":502,"message":"Network connection lost."}}]}`
+			}
+			_, _ = w.Write([]byte(reply))
+		}))
+		_, err := LLM{BaseURL: web.URL}.complete(context.Background(), nil, nil)
+		web.Close()
+		if requests != c.requests || (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
+			t.Errorf("%s: %d requests, err %v", name, requests, err)
+		}
+	}
+}
+
 func TestMCPCallTimesOut(t *testing.T) {
 	defer func(d time.Duration) { mcpCallTimeout = d }(mcpCallTimeout)
 	mcpCallTimeout = 100 * time.Millisecond

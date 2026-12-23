@@ -135,6 +135,8 @@ func (a *acpAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptR
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
 	case errors.Is(err, ErrMaxTokens):
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTokens, Usage: usage}, nil
+	case errors.Is(err, ErrRefused):
+		return acp.PromptResponse{StopReason: acp.StopReasonRefusal, Usage: usage}, nil
 	}
 	return acp.PromptResponse{}, acp.NewInternalError(map[string]any{"error": err.Error()})
 }

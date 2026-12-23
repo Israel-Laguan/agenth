@@ -32,6 +32,49 @@ type message struct {
 	Reasoning        *string          `json:"reasoning,omitempty"`
 	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	ReasoningDetails *json.RawMessage `json:"reasoning_details,omitempty"`
+
+	parts json.RawMessage // content that came as a list, such as Mistral's thinking and text
+}
+
+type plainMessage message // without the methods below
+
+func (m *message) UnmarshalJSON(data []byte) error {
+	in := struct {
+		*plainMessage
+		Content json.RawMessage `json:"content"`
+	}{plainMessage: (*plainMessage)(m)}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(in.Content, []byte("[")) {
+		if len(in.Content) == 0 {
+			return nil
+		}
+		return json.Unmarshal(in.Content, &m.Content)
+	}
+	var parts []struct{ Type, Text string }
+	if err := json.Unmarshal(in.Content, &parts); err != nil {
+		return err
+	}
+	text := ""
+	for _, p := range parts {
+		if p.Type == "text" {
+			text += p.Text
+		}
+	}
+	m.Content, m.parts = &text, in.Content
+	return nil
+}
+
+// MarshalJSON sends a list back as it came.
+func (m message) MarshalJSON() ([]byte, error) {
+	if m.parts == nil {
+		return json.Marshal(plainMessage(m))
+	}
+	return json.Marshal(struct {
+		plainMessage
+		Content json.RawMessage `json:"content"`
+	}{plainMessage(m), m.parts})
 }
 
 type toolCall struct {
@@ -44,13 +87,22 @@ type toolCall struct {
 	ExtraContent *json.RawMessage `json:"extra_content,omitempty"` // Gemini's thought signature
 }
 
+type choice struct {
+	Message            message         `json:"message"`
+	FinishReason       string          `json:"finish_reason"`
+	NativeFinishReason string          `json:"native_finish_reason"` // OpenRouter's, from the provider
+	Error              json.RawMessage `json:"error"`                // OpenRouter's, with the finish reason "error"
+}
+
+// cut reports whether the API says it cut the reply. Mistral says
+// "model_length" when the context is full.
+func (c choice) cut() bool {
+	return c.FinishReason == "length" || c.FinishReason == "model_length" || c.NativeFinishReason == "length"
+}
+
 type completion struct {
-	Choices []struct {
-		Message            message `json:"message"`
-		FinishReason       string  `json:"finish_reason"`
-		NativeFinishReason string  `json:"native_finish_reason"` // OpenRouter's, from the provider
-	} `json:"choices"`
-	Usage struct {
+	Choices []choice `json:"choices"`
+	Usage   struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`
@@ -101,7 +153,7 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 // cut reports whether a reply with tool calls was cut at its token limit. Some
 // APIs then still say "tool_calls", and even close the JSON of half a call.
 func (l LLM) cut(out completion) bool {
-	if c := out.Choices[0]; c.FinishReason == "length" || c.NativeFinishReason == "length" {
+	if out.Choices[0].cut() {
 		return true
 	}
 	for _, name := range []string{"max_tokens", "max_completion_tokens"} {
@@ -170,6 +222,9 @@ func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts in
 	}
 	if len(out.Choices) == 0 {
 		return out, 0, 0, fmt.Errorf("model API: response has no choices")
+	}
+	if c := out.Choices[0]; c.FinishReason == "error" {
+		return out, llmAttempts, 0, fmt.Errorf("model API: the reply broke off with an error: %s", c.Error[:min(len(c.Error), 500)])
 	}
 	return out, 0, 0, nil
 }

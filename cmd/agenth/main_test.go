@@ -802,6 +802,7 @@ func TestCutToolCallsDoNotRun(t *testing.T) {
 		runs          bool
 	}{
 		"finish reason":   {write + `,"finish_reason":"length"`, `{}`, false},
+		"context is full": {write + `,"finish_reason":"model_length"`, `{}`, false},
 		"native reason":   {write + `,"finish_reason":"tool_calls","native_finish_reason":"length"`, `{}`, false},
 		"limit reached":   {write + `,"finish_reason":"tool_calls"`, `{"max_tokens": 2}`, false}, // the fake model reports 2
 		"new limit name":  {write, `{"max_completion_tokens": 2}`, false},
@@ -820,6 +821,94 @@ func TestCutToolCallsDoNotRun(t *testing.T) {
 		if (err == nil) != c.runs || strings.Contains(m.last(), "reply was cut") == c.runs {
 			t.Errorf("%s: file: %v, request %s", name, err, m.last())
 		}
+	}
+}
+
+// An API that rejects an empty assistant message would reject the whole session.
+func TestEmptyReplyIsNotSentBack(t *testing.T) {
+	t.Parallel()
+	for name, reply := range map[string]string{
+		"empty":         `{"content":""}`,
+		"no content":    `{"content":null}`,
+		"only thinking": `{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}]}]}`,
+	} {
+		m := newModel(t, reply, say("42"))
+		if stdout, stderr, err := output(agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir())); err != nil || stdout != "42\n" {
+			t.Fatalf("%s: stdout %q, stderr %q, err %v", name, stdout, stderr, err)
+		}
+		if !strings.Contains(m.last(), `{"role":"assistant","content":"(empty reply)"}`) {
+			t.Errorf("%s: request %s", name, m.last())
+		}
+	}
+}
+
+// Mistral sends its thinking as parts of the content, and wants them back.
+func TestContentAsList(t *testing.T) {
+	t.Parallel()
+	parts := `[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}]},{"type":"text","text":"4"},{"type":"text","text":"2"}]`
+	call := use("bash", map[string]any{"command": "true"})
+	m := newModel(t,
+		strings.Replace(call, `"content":null`, `"content":`+parts, 1),
+		`{"content":`+parts+`}`,
+		say("bye"))
+	p := &parent{answer: "once"}
+	conn, stop := startACP(t, m, p)
+	defer stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}}); err != nil || r.StopReason != acp.StopReasonEndTurn {
+			t.Fatalf("stop %q, err %v", r.StopReason, err)
+		}
+	}
+	if n := strings.Count(m.last(), `"content":`+parts); n != 2 {
+		t.Errorf("%d lists sent back, want 2: %s", n, m.last())
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.text != "4242bye" {
+		t.Errorf("text %q", p.text)
+	}
+}
+
+func TestACPCutAndFilteredReplies(t *testing.T) {
+	t.Parallel()
+	write := use("write_file", map[string]any{"path": "a.txt", "content": "half"})
+	for name, c := range map[string]struct {
+		reply    string
+		stop     acp.StopReason
+		inMemory bool // the next request still has the first prompt
+	}{
+		"context is full": {say("half") + `,"finish_reason":"model_length"`, acp.StopReasonMaxTokens, true},
+		"filtered text":   {say("half") + `,"finish_reason":"content_filter"`, acp.StopReasonRefusal, false},
+		"filtered call":   {write + `,"finish_reason":"content_filter"`, acp.StopReasonRefusal, false},
+	} {
+		m := newModel(t, c.reply, say("fine"))
+		conn, stop := startACP(t, m, &parent{answer: "always"})
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		dir := t.TempDir()
+		s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("first prompt")}}); err != nil || r.StopReason != c.stop {
+			t.Errorf("%s: stop %q, err %v; want %q", name, r.StopReason, err, c.stop)
+		}
+		if r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("second")}}); err != nil || r.StopReason != acp.StopReasonEndTurn {
+			t.Errorf("%s: second prompt: stop %q, err %v", name, r.StopReason, err)
+		}
+		if strings.Contains(m.last(), "first prompt") != c.inMemory {
+			t.Errorf("%s: request %s", name, m.last())
+		}
+		if _, err := os.Stat(filepath.Join(dir, "a.txt")); err == nil {
+			t.Errorf("%s: the filtered call ran", name)
+		}
+		cancel()
+		stop()
 	}
 }
 
