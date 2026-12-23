@@ -17,7 +17,9 @@ import (
 // ServeACP takes orders from a parent process over in and out until it
 // disconnects or ctx ends. servers are added to those each session asks for.
 func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reader, out io.Writer) {
-	a := &acpAgent{llm: llm, servers: servers, sessions: map[acp.SessionId]*acpSession{}, ready: make(chan struct{})}
+	ctx, end := context.WithCancel(ctx)
+	defer end()
+	a := &acpAgent{ctx: ctx, llm: llm, servers: servers, sessions: map[acp.SessionId]*acpSession{}, ready: make(chan struct{})}
 	a.conn = acp.NewAgentSideConnection(a, out, in)
 	a.conn.SetLogger(slog.New(slog.DiscardHandler))
 	close(a.ready)
@@ -26,6 +28,10 @@ func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reade
 	case <-ctx.Done():
 	}
 	a.mu.Lock()
+	end() // no new sessions from here on
+	a.mu.Unlock()
+	a.starting.Wait() // their MCP servers already run
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, s := range a.sessions {
 		s.close()
@@ -33,6 +39,7 @@ func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reade
 }
 
 type acpAgent struct {
+	ctx     context.Context // ends when the parent is gone
 	llm     LLM
 	servers []acp.McpServer
 	conn    *acp.AgentSideConnection
@@ -40,6 +47,7 @@ type acpAgent struct {
 
 	mu       sync.Mutex
 	sessions map[acp.SessionId]*acpSession
+	starting sync.WaitGroup // sessions not in the map yet
 }
 
 type acpSession struct {
@@ -50,7 +58,8 @@ type acpSession struct {
 	allowed map[string]bool // tools the parent always allows; guarded by running
 
 	mu     sync.Mutex
-	cancel context.CancelFunc // stops the current prompt
+	work   context.Context // for the current prompt and those that wait
+	cancel context.CancelFunc
 }
 
 func (s *acpSession) close() {
@@ -73,6 +82,17 @@ func (a *acpAgent) Initialize(context.Context, acp.InitializeRequest) (acp.Initi
 }
 
 func (a *acpAgent) NewSession(ctx context.Context, p acp.NewSessionRequest) (acp.NewSessionResponse, error) {
+	a.mu.Lock()
+	if err := a.ctx.Err(); err != nil {
+		a.mu.Unlock()
+		return acp.NewSessionResponse{}, err
+	}
+	a.starting.Add(1)
+	a.mu.Unlock()
+	defer a.starting.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(a.ctx, cancel)()
 	servers := append(append([]acp.McpServer{}, a.servers...), p.McpServers...)
 	inner, err := NewSession(ctx, a.llm, Options{Dir: p.Cwd, Servers: servers, Attended: true})
 	if err != nil {
@@ -80,6 +100,7 @@ func (a *acpAgent) NewSession(ctx context.Context, p acp.NewSessionRequest) (acp
 	}
 	s := &acpSession{Session: inner, allowed: map[string]bool{}}
 	s.ctx, s.end = context.WithCancel(context.Background())
+	s.work, s.cancel = context.WithCancel(s.ctx)
 	id := acp.SessionId(rand.Text())
 	a.mu.Lock()
 	a.sessions[id] = s
@@ -96,7 +117,9 @@ func (a *acpAgent) session(id acp.SessionId) (*acpSession, error) {
 	return nil, acp.NewInvalidParams(map[string]any{"error": "unknown session"})
 }
 
-func (a *acpAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptResponse, error) {
+// Prompt ignores the request's own context: the SDK ends it when the session
+// gets another prompt, which should wait instead.
+func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptResponse, error) {
 	<-a.ready
 	s, err := a.session(p.SessionId)
 	if err != nil {
@@ -106,36 +129,47 @@ func (a *acpAgent) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptR
 	if err != nil {
 		return acp.PromptResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
 	}
+	s.mu.Lock()
+	ctx := s.work
+	s.mu.Unlock()
 	s.running.Lock()
 	defer s.running.Unlock()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(s.ctx, cancel)()
-	s.mu.Lock()
-	s.cancel = cancel
-	s.mu.Unlock()
+	if ctx.Err() != nil { // cancelled while it waited
+		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
+	}
 
+	between := "" // parents join the messages of a prompt
+	say := func(text string) {
+		// A failed update means the parent is gone, which also ends ctx.
+		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: p.SessionId, Update: acp.UpdateAgentMessageText(between + text)})
+		between = "\n\n"
+	}
 	in, out, total := s.InputTokens, s.OutputTokens, s.Tokens
-	_, err = s.Run(ctx, prompt, a.observer(ctx, p.SessionId, s))
+	_, err = s.Run(ctx, prompt, a.observer(ctx, p.SessionId, s, say))
 	var usage *acp.Usage // none when the model API reports none, as 0 would read as free
 	if s.Tokens > total {
 		usage = &acp.Usage{InputTokens: s.InputTokens - in, OutputTokens: s.OutputTokens - out, TotalTokens: s.Tokens - total}
 	}
+	// ACP has no stop reason for most of these, so the text says why.
+	explain := func() { say(err.Error()) }
 	switch {
-	case err == nil, errors.Is(err, ErrCommandFailed):
-		// The parent has the reply and saw the command fail, so it can judge.
+	case err == nil:
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
+	case errors.Is(err, ErrCommandFailed):
+		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
 	case ctx.Err() != nil:
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled, Usage: usage}, nil
-	case errors.Is(err, ErrStuck), errors.Is(err, ErrFailing):
-		// ACP has no stop reason for this, so the text says why.
-		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: p.SessionId, Update: acp.UpdateAgentMessageText(err.Error())})
-		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
-	case errors.Is(err, ErrMaxTurns):
+	case errors.Is(err, ErrStuck), errors.Is(err, ErrRepeating), errors.Is(err, ErrFailing), errors.Is(err, ErrMaxTurns), errors.Is(err, ErrRunTokens):
+		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
 	case errors.Is(err, ErrMaxTokens):
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTokens, Usage: usage}, nil
 	case errors.Is(err, ErrRefused):
+		if s.forgot {
+			err = fmt.Errorf("%w; what the tools did before that is not undone", err)
+		}
+		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonRefusal, Usage: usage}, nil
 	}
 	return acp.PromptResponse{}, acp.NewInternalError(map[string]any{"error": err.Error()})
@@ -162,13 +196,13 @@ func promptText(blocks []acp.ContentBlock) (string, error) {
 
 // observer streams a run to the parent, and asks it before any tool that can
 // change something.
-func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession) Observer {
+func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession, say func(string)) Observer {
 	// A failed update means the parent is gone, which also ends ctx.
 	send := func(u acp.SessionUpdate) {
 		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: id, Update: u})
 	}
 	return Observer{
-		Text: func(text string) { send(acp.UpdateAgentMessageText(text)) },
+		Text: say,
 		ToolStart: func(callID string, t Tool, args json.RawMessage) {
 			send(acp.StartToolCall(acp.ToolCallId(callID), t.Title,
 				acp.WithStartKind(t.Kind), acp.WithStartStatus(acp.ToolCallStatusPending), acp.WithStartRawInput(args)))
@@ -215,9 +249,8 @@ func (a *acpAgent) Cancel(_ context.Context, p acp.CancelNotification) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cancel != nil {
-		s.cancel()
-	}
+	s.cancel()
+	s.work, s.cancel = context.WithCancel(s.ctx)
 	return nil
 }
 

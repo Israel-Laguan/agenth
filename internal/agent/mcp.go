@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -68,10 +69,25 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 	var name string
 	var transport mcp.Transport
 	var stderr tailBuffer
+	stop := func() {} // ends the server and what it started
+	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+	defer cancel()
 	switch {
 	case server.Stdio != nil:
 		name = server.Stdio.Name
-		cmd := exec.Command(server.Stdio.Command, server.Stdio.Args...)
+		life, kill := context.WithCancel(context.Background())
+		cmd := exec.CommandContext(life, server.Stdio.Command, server.Stdio.Args...)
+		// Own process group, so what the server started ends with it.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 2 * time.Second
+		stop = func() {
+			kill()
+			if cmd.Process != nil { // Cancel does nothing once the server itself has ended
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		}
+		defer context.AfterFunc(ctx, kill)()
 		cmd.Dir = dir
 		cmd.Env = childEnv()
 		for _, e := range server.Stdio.Env {
@@ -87,14 +103,19 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 		return errors.New("unsupported MCP transport: use stdio or http")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
-	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: Version}, nil)
 	conn, err := client.Connect(ctx, transport, nil)
+	if ctx.Err() == context.DeadlineExceeded {
+		err = fmt.Errorf("no answer after %s", mcpConnectTimeout)
+	}
 	if err != nil {
+		stop()
 		return fmt.Errorf("MCP server %q: %w %s", name, err, strings.TrimSpace(stderr.String()))
 	}
-	s.closers = append(s.closers, conn.Close)
+	s.closers = append(s.closers, func() error {
+		defer stop()
+		return conn.Close()
+	})
 	for t, err := range conn.Tools(ctx, nil) {
 		if err != nil {
 			return fmt.Errorf("MCP server %q: list tools: %w", name, err)
@@ -106,7 +127,11 @@ func (s *Session) addMCP(ctx context.Context, dir string, server acp.McpServer) 
 			Schema:      t.InputSchema,
 			Kind:        acp.ToolKindOther,
 			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
-				return callMCP(ctx, conn, t.Name, args)
+				out, err := callMCP(ctx, conn, t.Name, args)
+				if log := strings.TrimSpace(stderr.String()); log != "" && errors.Is(err, errNoResult) {
+					err = fmt.Errorf("%w; its last messages: %s", err, log[max(0, len(log)-500):])
+				}
+				return out, err
 			},
 		}
 		if slices.ContainsFunc(s.tools, func(have Tool) bool { return have.Name == tool.Name }) {
@@ -125,6 +150,9 @@ func toolName(server, tool string) string {
 	return name[:min(len(name), 64)]
 }
 
+// errNoResult means the server could not be asked, or did not answer.
+var errNoResult = errors.New("MCP server failed")
+
 func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args json.RawMessage) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
 	defer cancel()
@@ -133,7 +161,7 @@ func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args jso
 		if ctx.Err() == context.DeadlineExceeded {
 			err = fmt.Errorf("no answer after %s", mcpCallTimeout)
 		}
-		return "", err
+		return "", fmt.Errorf("%w: %w", errNoResult, err)
 	}
 	var out tailBuffer
 	for _, c := range res.Content {

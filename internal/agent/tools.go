@@ -25,19 +25,26 @@ const (
 	maxTimeout     = 30 * time.Minute
 )
 
-// builtinTools runs bash in box, or directly when box is nil.
-func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
+// builtinTools runs bash in box, or directly when box is nil. What bash leaves
+// running goes into left.
+func builtinTools(root *os.Root, dir string, box *sandbox, left *groups) []Tool {
+	servers := " To start a server, add & and send its output to a file; it runs until the session ends."
+	if box != nil {
+		servers = " Whatever it starts in the background ends with it."
+	}
 	return []Tool{
 		{
 			Name:        "bash",
 			Title:       "bash",
-			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept.",
+			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept. Do not pipe a test run into head or tail, as that hides its failure." + servers,
 			Schema: object([]string{"command"}, map[string]any{
 				"command":         prop("string", "The command to run"),
 				"timeout_seconds": prop("integer", "Kill the command after this long (default 120, max 1800)"),
 			}),
 			Kind: acp.ToolKindExecute,
-			Run:  func(ctx context.Context, args json.RawMessage) (string, error) { return runBash(ctx, dir, box, args) },
+			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+				return runBash(ctx, dir, box, left, args)
+			},
 		},
 		{
 			Name:        "read_file",
@@ -78,17 +85,41 @@ func prop(kind, description string) map[string]any {
 	return map[string]any{"type": kind, "description": description}
 }
 
-func runBash(ctx context.Context, dir string, box *sandbox, raw json.RawMessage) (string, error) {
+// groups are the process groups of commands that left something running.
+type groups []int
+
+func (g *groups) add(id int) {
+	*g = slices.DeleteFunc(*g, func(id int) bool { return !running(id) }) // their numbers may be used again
+	*g = append(*g, id)
+}
+
+// shortcut: a process that left its group, as with setsid, is missed; run
+// commands in a PID namespace or cgroup when that matters.
+func (g *groups) kill() error {
+	for _, id := range *g {
+		_ = syscall.Kill(-id, syscall.SIGKILL)
+	}
+	return nil
+}
+
+func running(group int) bool { return syscall.Kill(-group, 0) == nil }
+
+const stillRuns = "\n[something this command started may still be running; it is stopped when the session ends]"
+
+func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw json.RawMessage) (string, error) {
 	var args struct {
-		Command string `json:"command"`
-		Timeout int    `json:"timeout_seconds"`
+		Command string      `json:"command"`
+		Timeout json.Number `json:"timeout_seconds"` // models also send "30" and 30.0
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", errBadArgs, err)
+	}
+	if strings.TrimSpace(args.Command) == "" {
+		return "", fmt.Errorf("%w: command is required", errBadArgs)
 	}
 	timeout := defaultTimeout
-	if args.Timeout > 0 {
-		timeout = time.Duration(min(args.Timeout, int(maxTimeout.Seconds()))) * time.Second
+	if seconds, _ := args.Timeout.Float64(); seconds > 0 {
+		timeout = time.Duration(min(seconds, maxTimeout.Seconds()) * float64(time.Second))
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -108,7 +139,18 @@ func runBash(ctx context.Context, dir string, box *sandbox, raw json.RawMessage)
 	if ctx.Err() == context.DeadlineExceeded {
 		err = fmt.Errorf("killed after %s", timeout)
 	}
-	return out.String(), err
+	if ctx.Err() != nil || cmd.Process == nil {
+		return out.String(), err
+	}
+	note := ""
+	if running(cmd.Process.Pid) {
+		left.add(cmd.Process.Pid)
+		note = stillRuns
+	}
+	if errors.Is(err, exec.ErrWaitDelay) { // bash succeeded, but its output is still held open
+		err, note = nil, stillRuns
+	}
+	return out.String() + note, err
 }
 
 func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
@@ -190,6 +232,9 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	}
 	if args.Old == "" || args.New == nil {
 		return "", errors.New("old and new are required, and old cannot be empty")
+	}
+	if args.Old == *args.New {
+		return "", errors.New("old and new are the same, so nothing would change")
 	}
 	path := relative(dir, args.Path)
 	if err := checkRegular(root, path); err != nil {

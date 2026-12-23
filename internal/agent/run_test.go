@@ -1,0 +1,310 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	acp "github.com/coder/acp-go-sdk"
+)
+
+// model answers with one body after another, then says "done".
+func model(t *testing.T, replies ...string) (LLM, *[]string) {
+	t.Helper()
+	old := retryDelay
+	retryDelay = time.Millisecond
+	var got []string
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body strings.Builder
+		_, _ = fmt.Fprint(&body, must(readAll(r)))
+		got = append(got, body.String())
+		reply := `{"choices":[{"message":{"content":"done"}}]}`
+		if len(replies) > 0 {
+			reply, replies = replies[0], replies[1:]
+		}
+		if status, rest, ok := strings.Cut(reply, "|"); ok {
+			code := 0
+			_, _ = fmt.Sscan(status, &code)
+			w.WriteHeader(code)
+			reply = rest
+		}
+		_, _ = w.Write([]byte(reply))
+	}))
+	t.Cleanup(func() { web.Close(); retryDelay = old })
+	return LLM{BaseURL: web.URL}, &got
+}
+
+func readAll(r *http.Request) (string, error) {
+	var raw json.RawMessage
+	err := json.NewDecoder(r.Body).Decode(&raw)
+	return string(raw), err
+}
+
+func must(s string, err error) string {
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+func callOf(tool string, args any) string {
+	raw, _ := json.Marshal(args)
+	return fmt.Sprintf(`{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":%q,"arguments":%q}}]}}],"usage":{"prompt_tokens":60,"completion_tokens":40,"total_tokens":100}}`, tool, raw)
+}
+
+func bashOf(command string) string { return callOf("bash", map[string]any{"command": command}) }
+
+func session(t *testing.T, llm LLM) (*Session, string) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := NewSession(context.Background(), llm, Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, dir
+}
+
+func TestBrokenResponsesAreRetried(t *testing.T) {
+	for name, reply := range map[string]string{
+		"only an error":     `{"error":{"code":502,"message":"overloaded"}}`,
+		"HTML":              `<html>Bad gateway</html>`,
+		"nothing":           ``,
+		"no choices":        `{"choices":[]}`,
+		"timeout":           `408|slow`,
+		"error, but stop":   `{"choices":[{"finish_reason":"stop","error":{"code":502},"message":{"content":"ha"}}]}`,
+		"error, no details": `{"choices":[{"finish_reason":"error","message":{"content":"ha"}}]}`,
+	} {
+		llm, got := model(t, reply)
+		if out, err := llm.complete(context.Background(), nil, nil); err != nil || *out.Choices[0].Message.Content != "done" || len(*got) != 2 {
+			t.Errorf("%s: %d requests, err %v", name, len(*got), err)
+		}
+	}
+	// A null error is none, and a reply agenth cannot read costs tokens each time.
+	for name, reply := range map[string]string{"null error": `{"choices":[{"error":null,"message":{"content":"done"}}]}`, "odd shape": `{"choices":[{"message":{"content":[1]}}]}`} {
+		llm, got := model(t, reply)
+		if _, err := llm.complete(context.Background(), nil, nil); len(*got) != 1 {
+			t.Errorf("%s: %d requests, err %v", name, len(*got), err)
+		}
+	}
+}
+
+func TestTokensOfFailedTriesCount(t *testing.T) {
+	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
+	llm, _ := model(t, failed, failed, strings.Replace(failed, "error", "stop", 1), `{"choices":[{"message":{"content":"ok"}}]}`)
+	s, _ := session(t, llm)
+	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || s.Tokens != 15 || s.InputTokens != 9 || s.OutputTokens != 6 {
+		t.Errorf("tokens %d = %d + %d, err %v", s.Tokens, s.InputTokens, s.OutputTokens, err)
+	}
+}
+
+// The server's limit is far below ours, and one turn alone is over it.
+func TestTooLongHistoryShrinks(t *testing.T) {
+	const limit = 20_000
+	n, refused := 0, 0
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch body := must(readAll(r)); {
+		case len(body) > limit:
+			refused++
+			http.Error(w, `{"error":{"message":"This model's maximum context length is 8192 tokens."}}`, http.StatusBadRequest)
+		case n < 3:
+			n++
+			_, _ = fmt.Fprint(w, bashOf(fmt.Sprintf("echo first; seq %d 9999; echo last", n)))
+		default:
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"done"}}]}`)
+		}
+	}))
+	defer web.Close()
+	for _, tokens := range []int{100_000, 5_000} { // a wrong and a right setting
+		n, refused = 0, 0
+		s, _ := session(t, LLM{BaseURL: web.URL, ContextTokens: tokens})
+		for range 2 {
+			if out, err := s.Run(context.Background(), "x", Observer{}); err != nil || out != "done" {
+				t.Fatalf("%d: %q, %v", tokens, out, err)
+			}
+		}
+		if (refused == 0) != (tokens == 5_000) {
+			t.Errorf("%d: %d requests refused", tokens, refused)
+		}
+		if s.size() > limit {
+			t.Errorf("%d: %d bytes", tokens, s.size())
+		}
+	}
+	// What cannot shrink fails instead of asking forever.
+	refused = 0
+	s, _ := session(t, LLM{BaseURL: web.URL})
+	if _, err := s.Run(context.Background(), strings.Repeat("x", limit), Observer{}); !errors.Is(err, errTooLong) || refused != 1 {
+		t.Errorf("err %v, %d requests", err, refused)
+	}
+}
+
+func TestRepeatsAndBudgetStopARun(t *testing.T) {
+	var alternating []string
+	for i := range 40 {
+		alternating = append(alternating, bashOf([]string{"echo ok 0.00$((RANDOM % 10))s", "true", "echo end"}[i%3]))
+	}
+	llm, got := model(t, alternating...)
+	s, _ := session(t, llm)
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 13 {
+		t.Errorf("err %v after %d requests", err, len(*got))
+	}
+	llm, got = model(t, alternating...)
+	llm.RunTokens = 250
+	s, _ = session(t, llm)
+	for i := range 2 { // each run has its own budget
+		if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 3*(i+1) {
+			t.Errorf("run %d: err %v after %d requests", i, err, len(*got))
+		}
+	}
+}
+
+func TestRefusedCallsAreShown(t *testing.T) {
+	bad := strings.Replace(callOf("bash", 1), `"arguments":"1"`, `"arguments":"{\"command\": \"ec"`, 1)
+	cut := strings.Replace(callOf("write_file", map[string]any{"path": "f", "content": "ha"}), `}],"usage"`, `,"finish_reason":"length"}],"usage"`, 1)
+	llm, _ := model(t, bad, callOf("nope", map[string]any{}), cut)
+	s, dir := session(t, llm)
+	var seen []string
+	_, err := s.Run(context.Background(), "x", Observer{
+		ToolStart: func(_ string, tool Tool, args json.RawMessage) {
+			if !json.Valid(args) {
+				t.Errorf("%s shown with invalid JSON %s", tool.Name, args)
+			}
+			seen = append(seen, tool.Title)
+		},
+		ToolEnd: func(_, output string, failed bool) { seen = append(seen, fmt.Sprint(failed, " ", output[:20])) },
+	})
+	want := "[bash true error: arguments are nope true error: unknown tool  write_file true error: your reply wa]"
+	if fmt.Sprint(seen) != want || err != nil {
+		t.Errorf("err %v, seen %q", err, seen)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "f")); err == nil {
+		t.Error("the cut call ran")
+	}
+}
+
+func TestRefusalLeavesANote(t *testing.T) {
+	filtered := `{"choices":[{"finish_reason":"content_filter","message":{"content":"no"}}]}`
+	llm, got := model(t, callOf("write_file", map[string]any{"path": "f", "content": "x"}), filtered, filtered)
+	s, _ := session(t, llm)
+	for i, noted := range []bool{false, true, true, false} { // the third follows a refusal of the second
+		_, err := s.Run(context.Background(), fmt.Sprint("prompt ", i), Observer{})
+		last := (*got)[len(*got)-1]
+		if errors.Is(err, ErrRefused) != (i < 2) || i != 3 && strings.Contains(last, "Files it changed") != noted {
+			t.Errorf("prompt %d: err %v, request %s", i, err, last)
+		}
+	}
+	if s.forgot {
+		t.Error("the note is still due")
+	}
+}
+
+func TestOddCalls(t *testing.T) {
+	object := strings.Replace(bashOf("x"), `"{\"command\":\"x\"}"`, `{"command":"echo from an object"}`, 1)
+	noID := strings.Replace(bashOf("echo no id"), `"id":"c1",`, "", 1)
+	llm, got := model(t, object, noID)
+	s, _ := session(t, llm)
+	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil {
+		t.Fatal(err)
+	}
+	last := (*got)[len(*got)-1]
+	if !strings.Contains(last, `from an object\n`) || !strings.Contains(last, `"arguments":"{\"command\":\"echo from an object\"}"`) {
+		t.Errorf("request %s", last)
+	}
+	id := s.messages[4].ToolCalls[0].ID
+	if len(id) != 9 || s.messages[5].ToolCallID != id {
+		t.Errorf("id %q, result for %q", id, s.messages[5].ToolCallID)
+	}
+}
+
+func TestToolArguments(t *testing.T) {
+	left := &groups{}
+	run := func(args string) (string, error) {
+		return runBash(context.Background(), t.TempDir(), nil, left, []byte(args))
+	}
+	for _, args := range []string{`{}`, `null`, `{"cmd":"ls"}`, `{"command":"ls","timeout_seconds":"soon"}`} {
+		if _, err := run(args); !errors.Is(err, errBadArgs) {
+			t.Errorf("%s: err %v", args, err)
+		}
+	}
+	for _, seconds := range []string{`"1"`, `1.0`, `0.5`} {
+		if _, err := run(`{"command":"sleep 5","timeout_seconds":` + seconds + `}`); err == nil || !strings.Contains(err.Error(), "killed after") {
+			t.Errorf("%s: err %v", seconds, err)
+		}
+	}
+	// Only a command that ran can leave the work unverified.
+	llm, got := model(t, callOf("bash", map[string]any{}))
+	s, dir := session(t, llm)
+	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || len(*got) != 2 {
+		t.Errorf("err %v, %d requests", err, len(*got))
+	}
+	_ = os.WriteFile(filepath.Join(dir, "f"), []byte("one"), 0o600)
+	if _, err := editFile(s.root, dir, []byte(`{"path":"f","old":"one","new":"one"}`)); err == nil {
+		t.Error("an edit that changes nothing succeeded")
+	}
+}
+
+func TestCutThinkingIsNoAnswer(t *testing.T) {
+	llm, _ := model(t, `{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"maybe"}}]}`)
+	s, _ := session(t, llm)
+	if out, err := s.Run(context.Background(), "x", Observer{}); out != "" || !errors.Is(err, ErrMaxTokens) {
+		t.Errorf("%q, %v", out, err)
+	}
+}
+
+// A server lasts for the session, so that later commands can use it.
+func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
+	for _, command := range []string{"sleep 60 & echo $!", "sleep 60 >/dev/null 2>&1 & echo $!"} {
+		llm, _ := model(t, bashOf(command))
+		s, _ := session(t, llm)
+		out := ""
+		if _, err := s.Run(context.Background(), "x", Observer{ToolEnd: func(_, o string, failed bool) {
+			out = o
+			if failed {
+				t.Errorf("%s failed: %s", command, o)
+			}
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		pid, _, _ := strings.Cut(out, "\n")
+		if alive(pid) != true || !strings.Contains(out, "until the session ends") && !strings.Contains(out, "when the session ends") {
+			t.Errorf("%s: alive %v, output %q", command, alive(pid), out)
+		}
+		_ = s.Close()
+		for i := 0; alive(pid) && i < 100; i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if alive(pid) {
+			t.Errorf("%s: outlived the session", command)
+		}
+	}
+}
+
+func alive(pid string) bool {
+	state, err := os.ReadFile("/proc/" + pid + "/stat")
+	return err == nil && !strings.Contains(string(state), ") Z ")
+}
+
+func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
+	s, dir := session(t, LLM{})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(500*time.Millisecond, cancel)
+	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "sleep 60 & echo $! > pid; wait"}}
+	if err := s.addMCP(ctx, dir, acp.McpServer{Stdio: server}); err == nil {
+		t.Fatal("connected")
+	}
+	pid, err := os.ReadFile(filepath.Join(dir, "pid"))
+	for i := 0; alive(strings.TrimSpace(string(pid))) && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil || alive(strings.TrimSpace(string(pid))) {
+		t.Errorf("the child of the server is alive, %v", err)
+	}
+}

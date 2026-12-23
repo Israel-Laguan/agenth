@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -20,6 +23,9 @@ const (
 	maxTurns = 100
 	maxSame  = 3 // identical turns in a row before the run counts as stuck
 
+	// Turns that only repeat earlier ones, less those that do something new.
+	maxRepeats = 10
+
 	// Turns in a row in which every tool call failed. A successful call, such
 	// as an edit between two failing test runs, starts the count again.
 	failuresToNudge = 5
@@ -28,6 +34,8 @@ const (
 	// bytesPerToken is low on purpose: English and code average nearer 4.
 	bytesPerToken = 3
 	trimmedResult = "[old result removed to save space; run the tool again if needed]"
+	cutResult     = "\n[middle of the result cut to save space]\n"
+	minResult     = 500 // bytes to keep of each result when even the latest turn is too long
 )
 
 var (
@@ -35,6 +43,10 @@ var (
 	ErrMaxTurns = fmt.Errorf("stopped after %d turns", maxTurns)
 	// ErrStuck means the model kept making the same calls and getting the same results.
 	ErrStuck = fmt.Errorf("stopped: the same tool calls gave the same results %d times in a row", maxSame)
+	// ErrRepeating means the model kept going back to calls it had made before.
+	ErrRepeating = errors.New("stopped: the model kept repeating earlier tool calls that gave the same results")
+	// ErrRunTokens means the run used up LLM.RunTokens.
+	ErrRunTokens = errors.New("stopped: the run used up its token budget")
 	// ErrFailing means the model kept making calls that failed.
 	ErrFailing = fmt.Errorf("stopped: every tool call failed for %d turns in a row", failuresToStop)
 	// ErrNoAnswer means the model stopped without saying anything, even when asked again.
@@ -54,7 +66,7 @@ var Version = "dev"
 
 const systemPrompt = `You are an autonomous agent working in the directory %s.
 Complete the user's task with the tools you have, and check your work.
-%sWhen you are done, reply with a short summary of the result.`
+%sWhen you are done, reply with a short summary of the result. Do not call a tool in that reply.`
 
 const unattended = "Nobody can answer questions while you work, so make reasonable choices yourself.\n"
 
@@ -70,12 +82,20 @@ const emptyReply = "(empty reply)"
 const nothingChanged = `No file in the working directory has changed, but this task needs a change. ` +
 	`Make it now, or say why it cannot be made. Then reply with the full summary of the result.`
 
+const forgotten = "[Your previous task in this session was stopped, and its messages were removed. Files it changed are still changed.]\n\n"
+
 const cutCall = `error: your reply was cut at its output token limit, so none of its tool calls ran. ` +
 	`Make smaller calls, for example write a long file in several parts.`
 
 const keepsFailing = "\n\n[Every tool call has failed for several turns. Stop and find the cause, then try a different approach.]"
 
-var errNotAllowed = errors.New("permission denied")
+// duration matches what makes two runs of the same tests look different.
+var duration = regexp.MustCompile(`\d+(\.\d+)?(ms|s)\b`)
+
+var (
+	errNotAllowed = errors.New("permission denied")
+	errBadArgs    = errors.New("bad arguments") // no command ran
+)
 
 // Tool is one function the model can call.
 type Tool struct {
@@ -105,6 +125,7 @@ type Session struct {
 	tools      []Tool
 	messages   []message
 	bashFailed bool // the last command that ran failed
+	forgot     bool // the last run was refused after it had used tools
 	closers    []func() error
 
 	requireChange bool
@@ -155,12 +176,13 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 			return nil, err
 		}
 	}
+	left := &groups{}
 	s := &Session{
 		llm:      llm,
 		root:     root,
-		tools:    builtinTools(root, dir, box),
+		tools:    builtinTools(root, dir, box, left),
 		messages: []message{{Role: "system", Content: &system}},
-		closers:  []func() error{root.Close},
+		closers:  []func() error{left.kill, root.Close},
 
 		requireChange: opts.RequireChange,
 	}
@@ -176,7 +198,7 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 	return s, nil
 }
 
-// Close stops the MCP servers and removes the sandbox.
+// Close stops the MCP servers and what commands left running, and removes the sandbox.
 func (s *Session) Close() error {
 	var errs []error
 	for _, c := range s.closers {
@@ -188,10 +210,16 @@ func (s *Session) Close() error {
 // Run works on prompt until the model stops calling tools, and returns its last reply.
 // The reply can come with an error that says why the work does not count as done.
 func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string, error) {
-	start := len(s.messages)
+	start, startTokens := len(s.messages), s.Tokens
+	forgot := s.forgot
+	if s.forgot = false; forgot {
+		prompt = forgotten + prompt
+	}
 	s.messages = append(s.messages, message{Role: "user", Content: &prompt})
 	var last string // the previous turn's calls and results
 	same := 1
+	seen := map[string]bool{} // turns so far, as in last
+	repeats := 0
 	failures := 0
 	reminded := map[error]bool{}
 	s.bashFailed = false
@@ -203,16 +231,27 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		s.trim()
-		out, err := s.llm.complete(ctx, s.messages, s.tools)
+		if s.llm.RunTokens > 0 && s.Tokens-startTokens >= s.llm.RunTokens {
+			return "", ErrRunTokens
+		}
+		if s.shrink(s.llm.ContextTokens * bytesPerToken) {
+			clear(seen) // the model may need the removed results again
+		}
+		out, err := s.complete(ctx)
+		for errors.Is(err, errTooLong) && s.shrink(s.size()/2) {
+			clear(seen)
+			out, err = s.complete(ctx)
+		}
 		if err != nil {
 			return "", err
 		}
 		s.Turns++
-		s.Tokens += out.Usage.TotalTokens
-		s.InputTokens += out.Usage.PromptTokens
-		s.OutputTokens += out.Usage.CompletionTokens
 		reply := out.Choices[0].Message
+		for i := range reply.ToolCalls {
+			if reply.ToolCalls[i].ID == "" {
+				reply.ToolCalls[i].ID = rand.Text()[:9] // Mistral wants 9 characters
+			}
+		}
 		reply.Role = "assistant"
 		text := ""
 		if reply.Content != nil {
@@ -221,7 +260,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
 			reply.parts = nil // without text they are only thinking
 			for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
-				if r != nil && strings.TrimSpace(text) == "" {
+				if r != nil && strings.TrimSpace(text) == "" && !out.Choices[0].cut() {
 					text = *r // where some models put their answer
 				}
 			}
@@ -230,6 +269,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			obs.Text(text)
 		}
 		if out.Choices[0].FinishReason == "content_filter" {
+			s.forgot = forgot || slices.ContainsFunc(s.messages[start:], func(m message) bool { return m.Role == "tool" })
 			s.messages = s.messages[:start] // ACP asks for this, and the filter would stop it again
 			return text, ErrRefused
 		}
@@ -264,14 +304,12 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		// Every call gets a result, even after a cancel: the API rejects a
 		// history with unanswered calls, and the session may go on.
 		var turn strings.Builder
-		allFailed := true
+		allFailed, edited := true, false
 		cut := s.llm.cut(out)
 		for i, call := range reply.ToolCalls {
-			result, failed := cutCall, true
-			if !cut {
-				result, failed = s.call(ctx, call, obs)
-			}
+			result, failed := s.call(ctx, call, cut, obs)
 			allFailed = allFailed && failed
+			edited = edited || !failed && (call.Function.Name == "write_file" || call.Function.Name == "edit_file")
 			if !json.Valid([]byte(call.Function.Arguments)) {
 				reply.ToolCalls[i].Function.Arguments = "{}" // some APIs reject bad JSON in history
 			}
@@ -282,6 +320,15 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			last, same = turn.String(), 1
 		} else if same++; same == maxSame {
 			return "", ErrStuck
+		}
+		if edited { // so the same test run is not a repeat
+			clear(seen)
+		}
+		if key := duration.ReplaceAllString(last, ""); !seen[key] {
+			seen[key] = true
+			repeats = max(repeats-1, 0)
+		} else if repeats++; repeats == maxRepeats {
+			return "", ErrRepeating
 		}
 		if !allFailed {
 			failures = 0
@@ -321,71 +368,58 @@ func fingerprint(root *os.Root) string {
 	return string(h.Sum(nil))
 }
 
-// trim replaces the oldest tool results when the history outgrows the limit.
-// It goes well below the limit, so it does not run again on every turn.
-// shortcut: only tool results shrink, so a very long run can still outgrow the
-// model; summarize old turns when tasks hit that.
-func (s *Session) trim() {
-	limit := s.llm.ContextTokens * bytesPerToken
-	size := jsonSize(toolDefs(s.tools))
-	latest := 0 // the latest turn starts at the last assistant message
-	for i, m := range s.messages {
-		size += jsonSize(m)
-		if m.Role == "assistant" {
-			latest = i
-		}
+// complete asks the model once, and counts the tokens of failed tries too.
+func (s *Session) complete(ctx context.Context) (completion, error) {
+	out, err := s.llm.complete(ctx, s.messages, s.tools)
+	for _, u := range []usage{out.failed, out.Usage} {
+		s.Tokens += u.TotalTokens
+		s.InputTokens += u.PromptTokens
+		s.OutputTokens += u.CompletionTokens
 	}
-	if limit <= 0 || size <= limit {
-		return
-	}
-	for i := range s.messages[:latest] {
-		m := &s.messages[i]
-		if m.Role != "tool" || len(*m.Content) <= len(trimmedResult) {
-			continue
-		}
-		size -= jsonSize(m)
-		text := trimmedResult
-		m.Content = &text
-		size += jsonSize(m)
-		if size <= limit*3/4 {
-			return
-		}
-	}
+	return out, err
 }
 
-func jsonSize(v any) int {
-	data, _ := json.Marshal(v) // everything here was already sent as JSON
-	return len(data)
-}
-
-func (s *Session) call(ctx context.Context, call toolCall, obs Observer) (result string, failed bool) {
+func (s *Session) call(ctx context.Context, call toolCall, cut bool, obs Observer) (result string, failed bool) {
 	args := json.RawMessage(call.Function.Arguments)
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
-	if !json.Valid(args) {
-		return "error: arguments are not valid JSON", true
+	t := Tool{Name: call.Function.Name, Title: call.Function.Name, Kind: acp.ToolKindOther}
+	at := slices.IndexFunc(s.tools, func(have Tool) bool { return have.Name == t.Name })
+	if at >= 0 {
+		t = s.tools[at]
 	}
-	for _, t := range s.tools {
-		if t.Name != call.Function.Name {
-			continue
-		}
-		if obs.ToolStart != nil {
-			obs.ToolStart(call.ID, t, args)
-		}
+	refusal := ""
+	switch {
+	case cut:
+		refusal = cutCall
+	case !json.Valid(args):
+		refusal = "error: arguments are not valid JSON"
+	case at < 0:
+		refusal = "error: unknown tool " + t.Name
+	}
+	if !json.Valid(args) {
+		args, _ = json.Marshal(string(args)) // to show them
+	}
+	if obs.ToolStart != nil {
+		obs.ToolStart(call.ID, t, args)
+	}
+	if refusal != "" {
+		result, failed = refusal, true
+	} else {
 		out, err := runTool(ctx, call.ID, t, args, obs)
-		if t.Name == "bash" && !errors.Is(err, errNotAllowed) {
+		if t.Name == "bash" && !errors.Is(err, errNotAllowed) && !errors.Is(err, errBadArgs) {
 			s.bashFailed = err != nil
 		}
 		if err != nil {
 			out = fmt.Sprintf("%s\nerror: %v", out, err)
 		}
-		if obs.ToolEnd != nil {
-			obs.ToolEnd(call.ID, out, err != nil)
-		}
-		return out, err != nil
+		result, failed = out, err != nil
 	}
-	return "error: unknown tool " + call.Function.Name, true
+	if obs.ToolEnd != nil {
+		obs.ToolEnd(call.ID, result, failed)
+	}
+	return result, failed
 }
 
 func runTool(ctx context.Context, id string, t Tool, args json.RawMessage, obs Observer) (string, error) {

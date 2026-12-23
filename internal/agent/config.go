@@ -28,6 +28,7 @@ func configPath() (string, error) {
 type settings struct {
 	Model         string                     `json:"model"`
 	ContextTokens int                        `json:"context_tokens"`
+	RunTokens     int                        `json:"run_tokens"`
 	Params        map[string]json.RawMessage `json:"params"` // copied into the request body
 }
 
@@ -37,6 +38,9 @@ var ownFields = []string{"model", "messages", "tools", "stream", "n"}
 func (s settings) check() error {
 	if s.ContextTokens < 0 {
 		return errors.New("context_tokens must be a positive number")
+	}
+	if s.RunTokens < 0 {
+		return errors.New("run_tokens must be a positive number")
 	}
 	for _, f := range ownFields {
 		if _, ok := s.Params[f]; ok {
@@ -91,11 +95,12 @@ func LoadProfile(name, model string) (llm LLM, note string, err error) {
 	if m, ok := p.Models[use.Model]; ok {
 		use.Model = cmp.Or(m.Model, use.Model)
 		use.ContextTokens = cmp.Or(m.ContextTokens, use.ContextTokens)
+		use.RunTokens = cmp.Or(m.RunTokens, use.RunTokens)
 		if m.Params != nil {
 			use.Params = m.Params // replaces, never merges
 		}
 	} else if len(p.Models) > 0 && use.Model != p.Model {
 		note = fmt.Sprintf("profile %q does not list model %q, so it gets the profile's own settings", name, use.Model)
 	}
-	return LLM{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: use.Model, ContextTokens: use.ContextTokens, Params: use.Params}, note, nil
+	return LLM{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: use.Model, ContextTokens: use.ContextTokens, RunTokens: use.RunTokens, Params: use.Params}, note, nil
 }

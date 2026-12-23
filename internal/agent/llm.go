@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +21,8 @@ type LLM struct {
 	Model   string
 	// ContextTokens is roughly how much history to send; 0 means no limit.
 	ContextTokens int
+	// RunTokens stops a run that has used this many; 0 means no limit.
+	RunTokens int
 	// Params are more fields for the request body.
 	Params map[string]json.RawMessage
 }
@@ -81,17 +85,28 @@ type toolCall struct {
 	ID       string `json:"id"`
 	Type     string `json:"type"`
 	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
+		Name      string    `json:"name"`
+		Arguments arguments `json:"arguments"`
 	} `json:"function"`
 	ExtraContent *json.RawMessage `json:"extra_content,omitempty"` // Gemini's thought signature
+}
+
+// arguments is JSON in a string. Some APIs send the object itself.
+type arguments string
+
+func (a *arguments) UnmarshalJSON(data []byte) error {
+	if bytes.HasPrefix(data, []byte("{")) {
+		*a = arguments(data)
+		return nil
+	}
+	return json.Unmarshal(data, (*string)(a))
 }
 
 type choice struct {
 	Message            message         `json:"message"`
 	FinishReason       string          `json:"finish_reason"`
 	NativeFinishReason string          `json:"native_finish_reason"` // OpenRouter's, from the provider
-	Error              json.RawMessage `json:"error"`                // OpenRouter's, with the finish reason "error"
+	Error              json.RawMessage `json:"error"`                // OpenRouter's, when the provider failed midway
 }
 
 // cut reports whether the API says it cut the reply. Mistral says
@@ -100,14 +115,23 @@ func (c choice) cut() bool {
 	return c.FinishReason == "length" || c.FinishReason == "model_length" || c.NativeFinishReason == "length"
 }
 
+type usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
 type completion struct {
 	Choices []choice `json:"choices"`
-	Usage   struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage   usage    `json:"usage"`
+	failed  usage    // of the tries before this one
 }
+
+// errTooLong means the history does not fit the model's context.
+var errTooLong = errors.New("the history is too long for the model")
+
+// tooLong matches how OpenAI, Mistral, Anthropic, llama.cpp and others say that.
+var tooLong = regexp.MustCompile(`(?i)context.?(length|window|size)|(prompt|input|request) is too (long|large)|too large for model`)
 
 const (
 	llmAttempts = 4
@@ -134,14 +158,19 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 	if err != nil {
 		return completion{}, err
 	}
+	var failed usage
 	for attempt := 1; ; attempt++ {
 		out, attempts, wait, err := l.post(ctx, body)
+		out.failed = failed
 		if err == nil || attempt >= attempts || ctx.Err() != nil {
 			return out, err
 		}
 		if wait > maxRetryAfter {
 			return out, fmt.Errorf("%w (retry after %s)", err, wait.Round(time.Second))
 		}
+		failed.PromptTokens += out.Usage.PromptTokens
+		failed.CompletionTokens += out.Usage.CompletionTokens
+		failed.TotalTokens += out.Usage.TotalTokens
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
@@ -208,23 +237,37 @@ func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts in
 	if err != nil {
 		return out, llmAttempts, 0, err
 	}
+	start := bytes.TrimSpace(data[:min(len(data), 500)])
 	if resp.StatusCode != http.StatusOK {
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
 			attempts = rateLimitAttempts
-		case resp.StatusCode >= 500:
+		case resp.StatusCode >= 500, resp.StatusCode == http.StatusRequestTimeout:
 			attempts = llmAttempts
 		}
-		return out, attempts, retryAfter(resp.Header), fmt.Errorf("model API: %s: %s", resp.Status, bytes.TrimSpace(data[:min(len(data), 500)]))
+		err := fmt.Errorf("model API: %s: %s", resp.Status, start)
+		if resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusBadRequest && tooLong.Match(data) {
+			err = fmt.Errorf("%w: %w", errTooLong, err)
+		}
+		return out, attempts, retryAfter(resp.Header), err
+	}
+	if !json.Valid(data) { // such as a proxy's error page, or nothing
+		return out, llmAttempts, 0, fmt.Errorf("model API: the response is not JSON: %q", start)
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return out, 0, 0, fmt.Errorf("model API: decode response: %w", err)
 	}
 	if len(out.Choices) == 0 {
-		return out, 0, 0, fmt.Errorf("model API: response has no choices")
+		return out, llmAttempts, 0, fmt.Errorf("model API: response has no choices: %s", start)
 	}
-	if c := out.Choices[0]; c.FinishReason == "error" {
-		return out, llmAttempts, 0, fmt.Errorf("model API: the reply broke off with an error: %s", c.Error[:min(len(c.Error), 500)])
+	c := out.Choices[0]
+	hasError := len(c.Error) > 0 && string(c.Error) != "null"
+	if c.FinishReason == "error" || hasError {
+		reason := "the API gave no reason"
+		if hasError {
+			reason = string(c.Error[:min(len(c.Error), 500)])
+		}
+		return out, llmAttempts, 0, fmt.Errorf("model API: the reply broke off with an error: %s", reason)
 	}
 	return out, 0, 0, nil
 }

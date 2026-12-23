@@ -870,7 +870,7 @@ func TestContentAsList(t *testing.T) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.text != "4242bye" {
+	if p.text != "42\n\n42bye" {
 		t.Errorf("text %q", p.text)
 	}
 }
@@ -972,5 +972,66 @@ func TestSandboxHidesProfiles(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(real); string(got) != config {
 		t.Errorf("a command changed the profiles: %s", got)
+	}
+}
+
+// A second prompt waits for the first. A cancel stops both, but not a later one.
+func TestACPPromptsWaitTheirTurn(t *testing.T) {
+	t.Parallel()
+	for _, cancelled := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		dir := t.TempDir()
+		m := newModel(t, use("bash", map[string]any{"command": "sleep 1; echo x > first"}), say("one"), say("two"), say("three"))
+		p := &parent{answer: "once"}
+		conn, stop := startACP(t, m, p)
+		s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results := make(chan acp.StopReason, 2)
+		prompt := func() {
+			r, _ := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
+			results <- r.StopReason
+		}
+		go prompt()
+		<-p.started
+		go prompt()
+		want := acp.StopReasonEndTurn
+		if cancelled {
+			want = acp.StopReasonCancelled
+			time.Sleep(300 * time.Millisecond) // the second prompt has to be there
+			_ = conn.Cancel(ctx, acp.CancelNotification{SessionId: s.SessionId})
+		}
+		if a, b := <-results, <-results; a != want || b != want {
+			t.Errorf("cancelled %v: stop reasons %q and %q", cancelled, a, b)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "first")); (err == nil) == cancelled {
+			t.Errorf("cancelled %v: file: %v", cancelled, err)
+		}
+		if prompt(); <-results != acp.StopReasonEndTurn {
+			t.Errorf("cancelled %v: the next prompt did not run", cancelled)
+		}
+		cancel()
+		stop()
+	}
+}
+
+func TestACPSaysTheWorkIsNotVerified(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m := newModel(t, use("bash", map[string]any{"command": "false"}), say("All good."), say("All good!"))
+	p := &parent{answer: "once"}
+	conn, stop := startACP(t, m, p)
+	defer stop()
+	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if want := "All good.\n\nAll good!\n\nthe last command failed, so the work is not verified"; err != nil || r.StopReason != acp.StopReasonEndTurn || p.text != want {
+		t.Errorf("stop %q, err %v, text %q", r.StopReason, err, p.text)
 	}
 }

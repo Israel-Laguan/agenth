@@ -48,6 +48,8 @@ Environment:
   AGENTH_BASE_URL * OpenAI-compatible API (default https://api.openai.com/v1)
   AGENTH_CONTEXT_TOKENS *
                     drop old tool results past about this size (default 100000)
+  AGENTH_RUN_TOKENS *
+                    stop a run once it has used this many tokens (default: no limit)
   AGENTH_PASS_ENV   more variables commands may see, as A,B (others are hidden)
 
 With -p and -f, commands run without asking, in a bubblewrap sandbox (Linux):
@@ -155,12 +157,16 @@ func run(ctx context.Context, args []string) error {
 
 func envLLM() (agent.LLM, error) {
 	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
-	if v := os.Getenv("AGENTH_CONTEXT_TOKENS"); v != "" {
+	for name, to := range map[string]*int{"AGENTH_CONTEXT_TOKENS": &llm.ContextTokens, "AGENTH_RUN_TOKENS": &llm.RunTokens} {
+		v := os.Getenv(name)
+		if v == "" {
+			continue
+		}
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			return llm, fmt.Errorf("AGENTH_CONTEXT_TOKENS must be a positive number, not %q", v)
+			return llm, fmt.Errorf("%s must be a positive number, not %q", name, v)
 		}
-		llm.ContextTokens = n
+		*to = n
 	}
 	return llm, nil
 }
