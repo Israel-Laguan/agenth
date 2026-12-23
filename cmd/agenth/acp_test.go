@@ -134,7 +134,7 @@ func TestACPShowsProgress(t *testing.T) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	want := "[model API: 503 Service Unavailable: busy; trying again in 1s]|hmm|in_progress|completed"
+	want := "[model API: 503 Service Unavailable: busy; trying again in 1s]\n|hmm|in_progress|completed"
 	if got := strings.Join(p.updates, "|"); got != want || p.text != "done" {
 		t.Errorf("updates %q, text %q", got, p.text)
 	}

@@ -7,7 +7,7 @@ fake model server and real model APIs. agenth's code was not changed.
 that day, unchanged, as `3e90c95`. Line numbers refer to it.
 
 **Fixed since, after this test:** see [fixed after the retest](#fixed-after-the-retest). The rest of this file describes agenth as it
-was tested.
+was tested. **Later still:** [under agentd](#under-agentd), with issue 1, MCP servers and N4 decided.
 
 **This test is not complete.** See [what was not tested](#not-tested).
 
@@ -300,7 +300,7 @@ as an object and missing ids (11), N3, the rest of 11, N4.
 
 The same cases, 3 times each on the fake server, now pass for issues 2 to 11 and N1 to N3. The cancel race was run 90 times: every prompt was cancelled.
 
-- **Issue 1, partly:** a run also stops after 5 net repeats of earlier turns (durations are ignored), and `run_tokens` sets a budget, off by default.
+- **Issue 1, partly** (this check was changed again, see [below](#issue-1-again)): a run also stops after 5 net repeats of earlier turns (durations are ignored), and `run_tokens` sets a budget, off by default.
   The new line in the system prompt did not stop Flint. Replayed over 48 logs of real runs, the check stops three, all of them Flint repeating itself
   after it was done, at turns 21, 25 and 31. That is still 15 to 20 turns late, so Flint needs a budget.
 - **Issue 5:** the parent is told in a last message. A failure before `| head`, `| tail`, `| tee` or `| cat` now counts, and 141 behind `head` does not.
@@ -310,4 +310,102 @@ The same cases, 3 times each on the fake server, now pass for issues 2 to 11 and
   JSON (answered with `id: null`). A dead MCP server is started again at the next call.
 - **Not changed, on purpose:** an MCP server that does not start still refuses the session, as a task without its tools would fail later and less clearly.
   In N4, thinking that comes as a list is still not taken as the answer, but it is shown. A list of plain strings now works, an object as `text` does not.
-- **New:** `in_progress`, thinking and retries reach the parent. agentd itself was not run with this version.
+- **New:** `in_progress`, thinking and retries reach the parent. agentd itself was not run with this version, but see below.
+
+## Under agentd
+
+Later on 2026-12-23: agenth `62de479`, then with the uncommitted changes named below, under a real agentd daemon built from its commit `ba9ccaa2`.
+Throwaway home, database and projects. A scripted model server gave exact cases, 3 runs each, and all runs of a case agreed. Before any real
+model, a scripted task looked for the real home, `.env`, `~/.agentd` and host processes from inside agentd's jail: all hidden, no network.
+
+**Works**
+
+| Case | Result |
+| --- | --- |
+| A file task, a question, `report_outcome` with a text as `result` and without `result` | `COMPLETED`, tokens recorded |
+| `ask_human` | `BLOCKED`, with the question |
+| No file changed though the task needs it | A person is asked |
+| Thinking, `in_progress`, a 502 and a 429 | `COMPLETED`, all readable in the timeline. 4 rows per call, so 100 turns with one call each stay below agentd's 500 rows |
+| A person's comment, `SIGTERM` and `SIGKILL` of agentd | The attempt is not counted. After a restart the task goes on and completes |
+| Task deadline, `kill -9` of agenth | The attempt is counted, and the reason is clear |
+| A server left in the background, plain, with `setsid` or in a subshell | Later commands can use it. After the task it is gone |
+| The README's `login` and `egress` adapter, with a fake key | The request reaches the API (401). A host that is not listed is refused |
+
+In no case was a process left. In agentd the jail does that: it ends with the session. agenth's own reaper runs there too, but its effect cannot be told apart.
+
+**Findings in agentd.** A1 and A6 were fixed after this test, in agentd's branch `fix/acp-unverified-reports`, not merged yet. The rest is open.
+
+- **A1, high: unverified work counts as done.** The model reports `completed`, and then agenth says "not verified", as the last command failed. agentd: `COMPLETED`.
+  The same after the repeat check, the turn limit, the token budget, a refusal and a cut reply. agentd reads only the model's report, and of the
+  stop reasons only `cancelled` (`internal/agent/acp/driver.go:142`, `process.go:42`). **Fix:** do not accept `completed` if the prompt did not end as
+  `end_turn`. For the failed command, which is `end_turn`, agenth must send a sign agentd can read, such as a field in the answer's `_meta`.
+  **Fixed:** both as described. The field is `agenth/unverified`, and a person gets the task with the reason. The cases above now end that way instead of `COMPLETED`, 3 runs each. The token budget was not run again; it ends with the same stop reason as the turn limit.
+- **A2, medium: nobody is told why.** agenth's reason is the end of the last message, and the timeline keeps the first 500 characters.
+  If a run is stopped before a report, it is tried 3 times, at 3 times the cost, and the person reads only "the agent reported no outcome". **Fix:** put the
+  stop reason and the end of the message in that text.
+- **A3, medium: only agentd's own MCP tools can be used.** Those of any other server are refused: `tool kind "other" is not one agentd can check` (`permission.go:104`).
+- **A4, low: "429" anywhere in an error is read as a quota problem,** also in the stderr of an MCP server that crashed (`errors.go`). The task fails at once, or waits as "Provider quota exhausted".
+- **A5, low:** the tokens of a cancelled attempt, or one past its deadline, are not recorded. Messages of two prompts are joined with nothing between them.
+- **A6, high: a right answer is lost over the shape of the report [R].** With `result` as an object, agentd wants a `summary` inside it (`acp_execution.go:42`), next to the
+  one at the top level. The refusal says only "summary is required", and the schema gives `result` no fields. Models that had sent the top-level one sent the same report again:
+  Ministral 36 times in one task, Codestral 3 times. Both had found the function. The attempt ends with "no outcome", and a person is asked.
+  **Fix:** use the top-level `summary` when `result` has none, or at least name `result.summary` in the error and the schema.
+  **Fixed:** the top-level `summary` is used, followed by the `result` as sent, and the error names `result.summary`. The same report is now accepted the first time, 3 of 3 [F].
+
+**Fixed in agenth:** a retry notice ran into the next thought ("trying again in 1sNow I write").
+
+**Real models under agentd**
+
+| Model | File task | Question |
+| --- | --- | --- |
+| Nemotron 3.5 Super VL | 2 of 2 `COMPLETED` | None finished |
+| Ministral 8B | 2 of 2 `COMPLETED` | 1 `COMPLETED`, 1 lost to A6 |
+| Codestral | 2 of 3 `COMPLETED`, tests pass. 1 asked a person where a file is, after guessing its path | 1 lost to A6, 1 asked a person for the answer, 1 `COMPLETED` with an invented answer |
+
+- The invented answer names a function and a file that do not exist. The model never opened a file. Neither agenth nor agentd can see that.
+- When agentd asks again for a report, agenth counts failures from zero. So Ministral made up to 13 failing reports in an attempt, above the limit of 10.
+- Not counted: tasks that ran out of time in the shared OpenRouter queue, and Ministral's last two, as this test's 40 minute limit ended the model proxy under them.
+  Ministral's lost question also had one attempt cut by the deadline and one by that limit. The attempt between them ended by itself, on A6.
+
+### An MCP server that does not start
+
+| Server | agentd, 3 runs each |
+| --- | --- |
+| Exits | 3 attempts in 10 s, no model request, then a person is asked, with the server's error |
+| Hangs | The same in 95 s |
+| Exits with "429" on stderr | A4 |
+
+**Recommended: keep refusing the session.** It costs no tokens and says why. agentd's own server is required anyway, as it carries `report_outcome`, and the tools of others do not work
+there (A3). Going on without the server would be hidden by A1. An `optional` mark in `-mcp` files can follow when someone needs it. ACP has no field for it.
+
+### Issue 1 again
+
+**Closed.** Without Flint, no run went on after its answer.
+
+| Model | Ended by itself | Cut off | Runs on after the answer |
+| --- | --- | --- | --- |
+| Nemotron 3 Ultra | 5 of 7 | 2 | 0 |
+| Nemotron 3.5 Super VL | 5 of 7 | 2 | 0 |
+| Nemotron 3 Nano Omni | 4 of 6 | 2 | 0 |
+| Particle 1 | 1 of 5 | 4 | 0 |
+| Codestral | 6 of 9 | 3 | 1: the same edit that changes nothing, 3 times after its tests passed. Stopped as stuck |
+| Ministral 8B | 6 of 9 | 3 | 0 |
+
+- Tasks: question, refactor and bug, up to 3 times each. "Cut off" is my 12 minute limit (10), an error from the API (3), a runaway reply (2) or a stopped run.
+  Those that hit my limit were still working. Most of them waited for each other, as six runs shared one queue: a fault of this test, not of agenth.
+- So **the bug task never ran to its end on an OpenRouter model**: the day's 1,000 free requests were used up before the repeat.
+- GLM 5.3 and Intellect 4 answered only 429, Gemma 4 only 403. Not tested.
+- **The repeat check stopped real work [F].** Editing with `sed` and testing again, waiting for a build in turns with another command, and reading five files again
+  all ended as "kept repeating". **Fixed:** a file changed since the last repeat clears the count, a command with `sleep` is not a repeat, the model is
+  warned after 5 net repeats and stopped after 10. All of these now finish, and a loop after the work is done still stops.
+- Replayed over 21 older logs and the new ones, the new rule stops two runs, both Flint's. The new logs have no repeat at all.
+- Left: a loop with `sleep` in it, or one that rewrites a file each time, runs to the turn limit or `run_tokens`.
+
+**Also found: an error after a rate limit was not retried [R, 2 of 3 Ministral runs].** Five 429s had used up the four tries that a broken reply gets.
+**Fixed:** each kind of error has its own count.
+
+### N4: thinking without an answer
+
+Kept as it is. In the flat field, the thinking may be the answer: vLLM puts all of it there with the wrong reasoning parser, and leaves `content` null
+(vllm-project/vllm issues 17349, 17609 and 19839) [D]. In a list the answer has a `text` part of its own, so thinking alone is no answer, and agenth asks again.
+None of the replies in this test's logs was thinking alone. Thinking on Mistral is still not testable: Small, Medium and both Magistral models allow 0 requests a minute on the free plan.

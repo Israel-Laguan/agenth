@@ -60,16 +60,21 @@ func TestErrorInsideReplyIsRetried(t *testing.T) {
 	defer func(d time.Duration) { retryDelay = d }(retryDelay)
 	retryDelay = time.Millisecond
 	for name, c := range map[string]struct {
-		failures, requests int
-		err                string
+		limited, failures, requests int
+		err                         string
 	}{
-		"clears": {3, 4, ""},
-		"stays":  {99, 4, "Network connection lost"},
+		"clears":             {0, 3, 4, ""},
+		"stays":              {0, 99, 4, "Network connection lost"},
+		"after a rate limit": {5, 3, 9, ""},
 	} {
 		requests := 0
 		web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			reply := `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`
-			if requests++; requests <= c.failures {
+			if requests++; requests <= c.limited {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if requests <= c.limited+c.failures {
 				reply = `{"choices":[{"message":{"content":"ha"},"finish_reason":"error","error":{"code":502,"message":"Network connection lost."}}]}`
 			}
 			_, _ = w.Write([]byte(reply))

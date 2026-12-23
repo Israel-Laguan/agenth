@@ -13,6 +13,7 @@ agent) is agentd's.
   is not told that nobody can answer.
 - [x] Checked with real models in agentd's jail.
 - [x] Release workflow.
+- [x] Run under a real agentd daemon after the stress test: [findings](stress-test-findings.md#under-agentd).
 - [ ] Push the tag `v0.1.0`, and check that agentd runs the published binary.
 
 ## In agentd
@@ -21,6 +22,10 @@ agenth is usable without these. They make it convenient.
 
 | Item | Why |
 | --- | --- |
+| Merge the branch `fix/acp-unverified-reports` (A1 and A6 in the [findings](stress-test-findings.md#under-agentd)). | Until then, unverified work counts as done, and a right answer can be lost over the shape of its report. |
+| Show agenth's stop reason to the person, and in the timeline (A2). | They read only "the agent reported no outcome", after 3 paid attempts. |
+| Allow the tools of other MCP servers (A3). | All are refused, so `-mcp` is of no use there. |
+| Do not read "429" in an MCP server's stderr as a quota problem (A4). | The task waits for a quota that is not the problem. |
 | Download a pinned agenth version and check its checksum. | Today you install it yourself. |
 | Choose the agent by project. | Routes know the stage and whether files change, not the project. |
 | Count attempts that hit the task deadline (agentd B-126, fix in Israel-Laguan/agentd#209). | A model that hangs is retried forever. |
@@ -46,6 +51,8 @@ agenth is usable without these. They make it convenient.
 | Load MCP tool schemas on demand (agentd T-064). Every schema goes out with every request, which matters with many tools. | P3 |
 | Warn about unknown `AGENTH_` variables. A misspelled `AGENTH_CONTEXT_TOKENS` is ignored in silence, while a misspelled profile field is an error. | P3 |
 | Show only the message of a model API error. The whole body is passed on, and OpenRouter's holds the account's user id, which ends up in agentd's task comments. | P3 |
+| An `optional` mark for servers in `-mcp` files. Today one that does not start refuses the session. | P3 |
+| The repeat check does not see a loop that waits (`sleep`) or rewrites a file each time. Only the turn limit and `run_tokens` stop it. | P3 |
 | Sandbox on macOS, and optionally for ACP sessions. | P3 |
 
 ## Not planned

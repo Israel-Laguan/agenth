@@ -41,6 +41,10 @@ func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reade
 	}
 }
 
+// unverifiedKey is where a prompt that ended normally says why its work is not
+// verified. agentd reads it.
+const unverifiedKey = "agenth/unverified"
+
 type acpAgent struct {
 	ctx     context.Context // ends when the parent is gone
 	llm     LLM
@@ -170,7 +174,8 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
 	case errors.Is(err, ErrCommandFailed):
 		explain()
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
+		// The parent may count a report the model made before, so tell it too.
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage, Meta: map[string]any{unverifiedKey: err.Error()}}, nil
 	case errors.Is(err, ErrStuck), errors.Is(err, ErrRepeating), errors.Is(err, ErrFailing), errors.Is(err, ErrMaxTurns), errors.Is(err, ErrRunTokens):
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
@@ -219,7 +224,7 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 				acp.WithStartKind(t.Kind), acp.WithStartStatus(acp.ToolCallStatusPending), acp.WithStartRawInput(args)))
 		},
 		Thought: func(text string) { send(acp.UpdateAgentThoughtText(text)) },
-		Retry:   func(text string) { send(acp.UpdateAgentThoughtText("[" + text + "]")) },
+		Retry:   func(text string) { send(acp.UpdateAgentThoughtText("[" + text + "]\n")) },
 		ToolRun: func(callID string) {
 			send(acp.UpdateToolCall(acp.ToolCallId(callID), acp.WithUpdateStatus(acp.ToolCallStatusInProgress)))
 		},

@@ -1038,7 +1038,7 @@ func TestACPSaysTheWorkIsNotVerified(t *testing.T) {
 	r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if want := "All good.\n\nAll good!\n\nthe last command failed, so the work is not verified"; err != nil || r.StopReason != acp.StopReasonEndTurn || p.text != want {
+	if want := "All good.\n\nAll good!\n\nthe last command failed, so the work is not verified"; err != nil || r.StopReason != acp.StopReasonEndTurn || r.Meta["agenth/unverified"] != "the last command failed, so the work is not verified" || p.text != want {
 		t.Errorf("stop %q, err %v, text %q", r.StopReason, err, p.text)
 	}
 }

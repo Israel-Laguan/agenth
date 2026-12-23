@@ -181,6 +181,13 @@ agentd picks an agent by stage and by whether the task changes files, so all its
 projects share these routes. The other fields are in agentd's
 [adapter guide](https://github.com/Israel-Laguan/agentd/blob/main/docs/acp-adapters.md).
 
+Two things to know about agentd today:
+
+- It refuses the tools of every MCP server but its own, so `-mcp` in `args` does not help.
+- Without the fix for A1 in the [findings](backlog/stress-test-findings.md#under-agentd), it accepts
+  every task the model reports as `completed`, also if agenth says at the end that the last
+  command failed or that it stopped the run. With it, such a task goes to a person.
+
 ## How it behaves
 
 - **Model:** any API with an OpenAI-compatible `/chat/completions` endpoint and
@@ -194,8 +201,10 @@ projects share these routes. The other fields are in agentd's
   usage, if the model API does.
 - **Limits:** a run stops after 100 turns, when the same calls give the same
   results 3 times in a row, when it keeps going back to earlier calls that give the
-  same results, or when every tool call fails for 10 turns in a row (the model is
-  warned after 5). An MCP call may take 5 minutes.
+  same results, or when every tool call fails for 10 turns in a row. For the last two
+  the model is warned after 5. Going back to a call after a file changed is not a
+  repeat, and neither is a command with `sleep`, so work and waiting go on.
+  An MCP call may take 5 minutes.
 - **MCP failures:** a server that does not start ends the session, so that a task never
   runs without its tools. One that ends later is started again at the next call. The
   call it ended in is not repeated, as it may have done its work.

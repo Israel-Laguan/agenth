@@ -24,7 +24,8 @@ const (
 	maxSame  = 3 // identical turns in a row before the run counts as stuck
 
 	// Turns that only repeat earlier ones, less those that do something new.
-	maxRepeats = 5
+	repeatsToNudge = 5
+	repeatsToStop  = 10
 
 	// Turns in a row in which every tool call failed. A successful call, such
 	// as an edit between two failing test runs, starts the count again.
@@ -88,6 +89,11 @@ const cutCall = `error: your reply was cut at its output token limit, so none of
 	`Make smaller calls, for example write a long file in several parts.`
 
 const keepsFailing = "\n\n[Every tool call has failed for several turns. Stop and find the cause, then try a different approach.]"
+
+const keepsRepeating = "\n\n[You are repeating earlier calls that gave the same results. If the task is done, reply with the summary and do not call a tool.]"
+
+// waits matches a command that waits, such as one that polls a slow build.
+var waits = regexp.MustCompile(`\bsleep\b`)
 
 // duration matches what makes two runs of the same tests look different.
 var duration = regexp.MustCompile(`\d+(\.\d+)?(ms|s)\b`)
@@ -231,6 +237,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 	same := 1
 	seen := map[string]bool{} // turns so far, as in last
 	repeats := 0
+	files := "" // the fingerprint at the last repeat
 	failures := 0
 	reminded := map[error]bool{}
 	s.bashFailed = false
@@ -277,7 +284,10 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
 			reply.parts = nil // without text they are only thinking
 			if !out.Choices[0].cut() {
-				text, thought = thought, "" // where some models put their answer
+				// Some servers put the whole answer here, such as vLLM with the wrong
+				// reasoning parser. In a content list the answer has a part of its own,
+				// so thinking alone there (reply.thinking) is no answer.
+				text, thought = thought, ""
 			}
 		}
 		if thought += reply.thinking; strings.TrimSpace(thought) != "" && obs.Thought != nil {
@@ -322,12 +332,12 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		// Every call gets a result, even after a cancel: the API rejects a
 		// history with unanswered calls, and the session may go on.
 		var turn strings.Builder
-		allFailed, edited := true, false
+		allFailed, waiting := true, false
 		cut := s.llm.cut(out)
 		for i, call := range reply.ToolCalls {
 			result, failed := s.call(ctx, call, cut, obs)
 			allFailed = allFailed && failed
-			edited = edited || !failed && (call.Function.Name == "write_file" || call.Function.Name == "edit_file")
+			waiting = waiting || call.Function.Name == "bash" && waits.MatchString(string(call.Function.Arguments))
 			if !json.Valid([]byte(call.Function.Arguments)) {
 				reply.ToolCalls[i].Function.Arguments = "{}" // some APIs reject bad JSON in history
 			}
@@ -336,32 +346,49 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		}
 		if turn.String() != last {
 			last, same = turn.String(), 1
-		} else if same++; same == maxSame {
-			return "", ErrStuck
-		}
-		if edited { // so the same test run is not a repeat
-			clear(seen)
+		} else if !waiting {
+			if same++; same == maxSame {
+				return "", ErrStuck
+			}
 		}
 		if !allFailed {
 			failures = 0
-			if key := duration.ReplaceAllString(last, ""); !seen[key] {
+			key := duration.ReplaceAllString(last, "")
+			if seen[key] && !waiting {
+				before := files
+				if files = fingerprint(s.root); before != "" && files != before {
+					clear(seen) // the same test run after an edit is not a repeat
+				}
+			}
+			if !seen[key] || waiting {
 				seen[key] = true
 				repeats = max(repeats-1, 0)
-			} else if repeats++; repeats == maxRepeats {
+				continue
+			}
+			switch repeats++; repeats {
+			case repeatsToNudge:
+				s.addToLastResult(keepsRepeating)
+			case repeatsToStop:
 				return "", ErrRepeating
 			}
 			continue
 		}
 		switch failures++; failures {
 		case failuresToNudge:
-			// Part of the result, as some APIs reject a user message after a tool's.
-			nudged := *s.messages[len(s.messages)-1].Content + keepsFailing
-			s.messages[len(s.messages)-1].Content = &nudged
+			s.addToLastResult(keepsFailing)
 		case failuresToStop:
 			return "", ErrFailing
 		}
 	}
 	return "", ErrMaxTurns
+}
+
+// addToLastResult tells the model something as part of a tool's result, as some
+// APIs reject a user message after one.
+func (s *Session) addToLastResult(note string) {
+	last := &s.messages[len(s.messages)-1]
+	text := *last.Content + note
+	last.Content = &text
 }
 
 // fingerprint changes when any file under root does, whichever tool did it.

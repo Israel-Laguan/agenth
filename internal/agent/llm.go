@@ -186,10 +186,12 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		return completion{}, err
 	}
 	var failed usage
-	for attempt := 1; ; attempt++ {
+	tries := map[int]int{} // by limit, so a wait for a rate limit does not use up the tries of a broken reply
+	for {
 		out, attempts, wait, err := l.post(ctx, body)
 		out.failed = failed
-		if err == nil || attempt >= attempts || ctx.Err() != nil {
+		tries[attempts]++
+		if err == nil || tries[attempts] >= attempts || ctx.Err() != nil {
 			return out, err
 		}
 		if wait > maxRetryAfter {
@@ -198,7 +200,7 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		failed.PromptTokens += out.Usage.PromptTokens
 		failed.CompletionTokens += out.Usage.CompletionTokens
 		failed.TotalTokens += out.Usage.TotalTokens
-		wait = max(wait, retryDelay<<(attempt-1))
+		wait = max(wait, retryDelay<<(tries[attempts]-1))
 		if l.retry != nil {
 			reason, _, _ := strings.Cut(err.Error(), ": {") // the body can hold account details
 			l.retry(fmt.Sprintf("%s; trying again in %s", reason[:min(len(reason), 200)], wait.Round(time.Second)))

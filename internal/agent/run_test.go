@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -153,8 +154,10 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	}
 	llm, got := model(t, alternating...)
 	s, _ := session(t, llm)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 8 {
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 13 {
 		t.Errorf("err %v after %d requests", err, len(*got))
+	} else if n := strings.Count((*got)[12], "You are repeating"); n != 1 {
+		t.Errorf("warned %d times", n)
 	}
 	llm, got = model(t, alternating...)
 	llm.RunTokens = 250
@@ -162,6 +165,33 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	for i := range 2 { // each run has its own budget
 		if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 3*(i+1) {
 			t.Errorf("run %d: err %v after %d requests", i, err, len(*got))
+		}
+	}
+}
+
+// Runs that repeat calls but still get somewhere.
+func TestWorkIsNotTakenForRepeats(t *testing.T) {
+	edits := []string{bashOf("seq 9 > f")}
+	for i := range 9 {
+		edits = append(edits, bashOf(fmt.Sprintf("sed -i s/%d/x$RANDOM/ f", i+1)), bashOf("true"), bashOf("echo ok"))
+	}
+	reads := []string{bashOf("echo a > a; echo b > b; echo c > c; echo d > d; echo e > e")}
+	for i := range 12 {
+		reads = append(reads, callOf("read_file", map[string]string{"path": string(rune('a' + i%6))}))
+	}
+	var polls []string
+	for range 12 {
+		polls = append(polls, bashOf("sleep 0.01; echo not yet"), bashOf("sleep 0.01; echo not yet"), bashOf("echo no log"))
+	}
+	for name, calls := range map[string][]string{
+		"edits by command": edits, "files read again": reads, "waiting": polls,
+		"waiting with one call": slices.Repeat(polls[:1], 6),
+		"waiting for a file":    append(slices.Repeat([]string{bashOf("sleep 0.01; cat result")}, 4), bashOf("true")),
+	} {
+		llm, _ := model(t, calls...)
+		s, _ := session(t, llm)
+		if out, err := s.Run(context.Background(), "x", Observer{}); err != nil || out != "done" {
+			t.Errorf("%s: %q, %v", name, out, err)
 		}
 	}
 }
