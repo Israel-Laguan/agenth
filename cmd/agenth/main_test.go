@@ -210,7 +210,8 @@ func (p *parent) RequestPermission(_ context.Context, r acp.RequestPermissionReq
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	raw, _ := json.Marshal(r.ToolCall.RawInput)
-	p.asked = append(p.asked, *r.ToolCall.Title+" "+string(raw))
+	title, _ := r.ToolCall.Title.Value()
+	p.asked = append(p.asked, title+" "+string(raw))
 	return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeSelected(p.answer)}, nil
 }
 
@@ -223,8 +224,10 @@ func (p *parent) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 	if c := n.Update.AgentThoughtChunk; c != nil {
 		p.updates = append(p.updates, c.Content.Text.Text)
 	}
-	if c := n.Update.ToolCallUpdate; c != nil && c.Status != nil {
-		p.updates = append(p.updates, string(*c.Status))
+	if c := n.Update.ToolCallUpdate; c != nil {
+		if status, ok := c.Status.Value(); ok {
+			p.updates = append(p.updates, string(status))
+		}
 	}
 	if n.Update.ToolCall != nil {
 		p.started <- struct{}{}
@@ -1036,9 +1039,11 @@ func TestACPSaysTheWorkIsNotVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
+	var reason string
+	_ = r.Meta.Get("agenth/unverified", &reason)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if want := "All good.\n\nAll good!\n\nthe last command failed, so the work is not verified"; err != nil || r.StopReason != acp.StopReasonEndTurn || r.Meta["agenth/unverified"] != "the last command failed, so the work is not verified" || p.text != want {
+	if want := "All good.\n\nAll good!\n\nthe last command failed, so the work is not verified"; err != nil || r.StopReason != acp.StopReasonEndTurn || reason != "the last command failed, so the work is not verified" || p.text != want {
 		t.Errorf("stop %q, err %v, text %q", r.StopReason, err, p.text)
 	}
 }

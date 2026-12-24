@@ -84,11 +84,12 @@ func TestACPBadInput(t *testing.T) {
 	}
 }
 
-// Without a pause, the SDK alone lets most of these prompts run.
+// Without a pause, the SDK alone cancels a prompt that waits for another, and
+// answers some of those cancelled by their request with an error.
 func TestACPCancelRightBehindItsPrompt(t *testing.T) {
 	t.Parallel()
 	var replies []string
-	for range 60 { // a cancelled prompt may have asked already
+	for range 120 { // a cancelled prompt may have asked already
 		replies = append(replies, say("ran"))
 	}
 	m := newModel(t, replies...)
@@ -102,7 +103,11 @@ func TestACPCancelRightBehindItsPrompt(t *testing.T) {
 		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{"sessionId":%q,"prompt":[{"type":"text","text":"x"}]}}`+"\n", id, session)
 	}
 	cancel := fmt.Sprintf(`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":%q}}`+"\n", session)
-	for i := range 30 {
+	for i := range 60 {
+		cancel := cancel
+		if i%2 == 1 {
+			cancel = fmt.Sprintf(`{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":%d}}`+"\n", 2*i+1)
+		}
 		// The second prompt came after the cancel, so it runs.
 		_, _ = io.WriteString(r, prompt(2*i+1)+cancel+prompt(2*i+2))
 		for range 2 {

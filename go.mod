@@ -3,7 +3,7 @@ module agenth
 go 1.26.2
 
 require (
-	github.com/coder/acp-go-sdk v0.13.5
+	github.com/coder/acp-go-sdk v0.20.0
 	github.com/modelcontextprotocol/go-sdk v1.6.0
 )
 

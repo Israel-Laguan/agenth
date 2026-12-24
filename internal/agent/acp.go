@@ -135,7 +135,8 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 	if err != nil {
 		return acp.PromptResponse{}, err
 	}
-	id, _ := p.Meta[requestKey].(string)
+	var id string
+	_ = p.Meta.Get(requestKey, &id)
 	req := request{s.ctx, func() {}}
 	if r, ok := a.requests.Load(id); ok {
 		req = r.(request)
@@ -151,7 +152,8 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		s.work, s.cancel = context.WithCancel(s.ctx)
 	}
 	ctx := s.work
-	if before, ok := p.Meta[cancelsKey].(float64); ok && int(before) < s.cancels { // cancelled before it got here
+	var before int
+	if p.Meta.Get(cancelsKey, &before) == nil && before < s.cancels { // cancelled before it got here
 		s.mu.Unlock()
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 	}
@@ -175,7 +177,7 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 	_, err = s.Run(ctx, prompt, a.observer(ctx, p.SessionId, s, say))
 	var usage *acp.Usage // none when the model API reports none, as 0 would read as free
 	if s.Tokens > total {
-		usage = &acp.Usage{InputTokens: s.InputTokens - in, OutputTokens: s.OutputTokens - out, TotalTokens: s.Tokens - total}
+		usage = &acp.Usage{InputTokens: int64(s.InputTokens - in), OutputTokens: int64(s.OutputTokens - out), TotalTokens: int64(s.Tokens - total)}
 	}
 	// ACP has no stop reason for most of these, so the text says why.
 	explain := func() { say(err.Error()) }
@@ -187,7 +189,8 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 	case errors.Is(err, ErrCommandFailed):
 		explain()
 		// The parent may count a report the model made before, so tell it too.
-		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage, Meta: map[string]any{unverifiedKey: err.Error()}}, nil
+		meta, _ := acp.NewMeta(map[string]any{unverifiedKey: err.Error()}) // a string always encodes
+		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage, Meta: meta}, nil
 	case errors.Is(err, ErrStuck), errors.Is(err, ErrRepeating), errors.Is(err, ErrFailing), errors.Is(err, ErrMaxTurns), errors.Is(err, ErrRunTokens):
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
@@ -254,7 +257,7 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 			}
 			resp, err := a.conn.RequestPermission(ctx, acp.RequestPermissionRequest{
 				SessionId: id,
-				ToolCall:  acp.ToolCallUpdate{ToolCallId: acp.ToolCallId(callID), Title: &t.Title, Kind: &t.Kind, RawInput: args},
+				ToolCall:  acp.ToolCallUpdate{ToolCallId: acp.ToolCallId(callID), Title: acp.PatchSet(t.Title), Kind: acp.PatchSet(t.Kind), RawInput: acp.PatchSet(args)},
 				Options: []acp.PermissionOption{
 					{OptionId: "once", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce},
 					{OptionId: "always", Name: "Always allow " + t.Title, Kind: acp.PermissionOptionKindAllowAlways},
@@ -296,6 +299,10 @@ func (a *acpAgent) Authenticate(context.Context, acp.AuthenticateRequest) (acp.A
 
 func (a *acpAgent) Logout(context.Context, acp.LogoutRequest) (acp.LogoutResponse, error) {
 	return acp.LogoutResponse{}, acp.NewMethodNotFound(acp.AgentMethodLogout)
+}
+
+func (a *acpAgent) DeleteSession(context.Context, acp.DeleteSessionRequest) (acp.DeleteSessionResponse, error) {
+	return acp.DeleteSessionResponse{}, acp.NewMethodNotFound(acp.AgentMethodSessionDelete)
 }
 
 func (a *acpAgent) ListSessions(context.Context, acp.ListSessionsRequest) (acp.ListSessionsResponse, error) {
