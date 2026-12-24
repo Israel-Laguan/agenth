@@ -61,7 +61,8 @@ model its own settings, under its id or under a name you choose:
 `agenth -profile openrouter -model quick` uses the same model without thinking.
 
 - The `params`, `context_tokens` and `run_tokens` of an entry replace the profile's. They are
-  never merged, so repeat what you want to keep. `"params": {}` means none.
+  never merged, so repeat what you want to keep. `"params": {}` means none,
+  and so does `"run_tokens": 0`. `"context_tokens": 0` counts as not set.
 - A model that is not listed gets the profile's settings.
 - `model`, `messages`, `tools`, `stream` and `n` cannot be in `params`.
 - Many APIs ignore a misspelled field in `params` without an error. agenth prints
@@ -83,7 +84,7 @@ since. **[T]** was tested with agenth, **[D]** is from official docs, **[S]** fr
 | OpenRouter, Gemma 4 26B | Does not think unless asked. `reasoning.max_tokens: 100` turned it on and it used 1,446 and 1,817 | [T] | config: do not rely on a budget |
 | OpenRouter, all | A setting the provider lacks is ignored, unless `provider.require_parameters` is true | [D][or-p] | config |
 | OpenRouter | Invented fields are ignored. A bad *value* for a known field is a 400 | [T] | nobody |
-| OpenRouter, Gemma 4 26B | A tool call carries an encrypted `reasoning_details` even with no thinking. Leaving it out worked here | [T] | code, for every model |
+| OpenRouter, Gemma 4 26B | A tool call carries an encrypted `reasoning_details` even with no thinking. Sending it back and leaving it out both worked | [T] | code: agenth sends it back |
 | OpenRouter, free models | Long 429, 503 and 504 spells from the shared pool | [T] | agenth retries already |
 | Poolside, Laguna | Thinking is on. Off with `chat_template_kwargs: {enable_thinking: false}` | [D][ps] | config |
 | Poolside, Laguna | `reasoning_content` should be sent back | [D][ps] | code, for every model |

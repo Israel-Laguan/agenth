@@ -15,8 +15,8 @@ whole system, so decide whether you want it on your machine.
 ## Why does it refuse my working directory?
 
 The sandbox makes that directory writable, so it cannot be `/`. It also cannot contain
-`~/.agenth/config.json`, where your API keys are, so your home directory does not work either.
-Use a project directory.
+`~/.agenth/config.json`, where your API keys are. So once you have that file, your home directory
+does not work either. Use a project directory.
 
 ## Downloads fail in commands
 
@@ -41,13 +41,14 @@ too small for the task, or of a task that is already done. The exact limits are 
 
 ## It says "model reply was cut at its token limit"
 
-Raise `max_tokens` in the profile's `params`, or limit the model's thinking, which usually counts
+Raise the output limit in the profile's `params` (`max_tokens`, or `max_completion_tokens` for some models), or limit the model's thinking, which usually counts
 towards the same limit. See [Settings per model](configuration.md#settings-per-model).
 
 ## I get 429 errors
 
-agenth waits and tries again for about a minute, or as long as the API asks, up to 5 minutes. After that the run
-fails. Free models often have long spells like this, so try another model or a paid one.
+agenth tries up to 7 times, which takes about a minute. If the API says how long to wait, it waits that
+long before each try, so a run can take much longer. If it asks for more than 5 minutes at once, the run
+fails right away. Free models often have long spells like this, so try another model or a paid one.
 
 ## My local model forgets the task
 

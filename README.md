@@ -91,8 +91,8 @@ To switch between models, put them in [profiles](docs/configuration.md#profiles)
 ## Safety
 
 With `-p` and `-f` nobody approves commands, so they run in a sandbox: they can write only to
-the working directory and a private `/tmp`, and have no network. They can still **read** most of
-your disk, and what they print goes to the model. ACP sessions and MCP servers are not
+the working directory and a private `/tmp`, and have no network unless you pass `-net`. They can still
+**read** most of your disk, and what they print goes to the model. ACP sessions and MCP servers are not
 sandboxed. Read [Safety](docs/safety.md) before you use it on anything that matters.
 
 ## Documentation

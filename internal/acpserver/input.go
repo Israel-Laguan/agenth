@@ -62,11 +62,14 @@ func (a *acpAgent) readInput(in io.Reader, sdk *io.PipeWriter, out io.Writer) {
 	}
 }
 
-// isRequest reports whether the SDK will answer line.
+// isRequest reports whether the SDK will answer line. It drops a line whose
+// fields have other types than these.
 func isRequest(line []byte) bool {
 	var msg struct {
-		ID     *json.RawMessage `json:"id"`
-		Method string           `json:"method"`
+		JSONRPC string            `json:"jsonrpc"`
+		ID      *json.RawMessage  `json:"id"`
+		Method  string            `json:"method"`
+		Error   *acp.RequestError `json:"error"`
 	}
 	return json.Unmarshal(line, &msg) == nil && msg.ID != nil && msg.Method != ""
 }

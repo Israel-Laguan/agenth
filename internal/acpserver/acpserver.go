@@ -42,10 +42,10 @@ func Serve(ctx context.Context, client llm.Client, servers []acp.McpServer, vers
 	a.mu.Unlock()
 	a.starting.Wait() // their MCP servers already run
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	for _, s := range a.sessions {
 		s.close()
 	}
+	a.mu.Unlock() // some answers need it
 	// The SDK answers in the background, and agenth exits after this.
 	for end := time.Now().Add(answerTimeout); a.unanswered.Load() > 0 && time.Now().Before(end); {
 		time.Sleep(time.Millisecond)

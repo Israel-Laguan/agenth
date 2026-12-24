@@ -29,7 +29,7 @@
 - **Environment:** commands see only basic variables such as `PATH` and `HOME`,
   so tokens in your shell stay out. Name others they need in `AGENTH_PASS_ENV`,
   for example `JAVA_HOME,GOPROXY`. MCP servers get everything except
-  `AGENTH_API_KEY`.
+  `AGENTH_API_KEY`, plus what their own `env` sets.
 
 ## ACP
 

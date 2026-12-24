@@ -9,7 +9,7 @@
    command: agenth
    args: [-profile, "{{login}}", -model, "{{model}}"]
    egress: ["api.example.com:443"]   # the host in the profile's base_url
-   login: { file: .agenth/config.json, under: profiles, entries: [strong] }
+   login: { file: .agenth/config.json, under: profiles, entries: [strong] }  # in your home directory
    tools: { content_fields: [new] }  # lets agentd's hooks see the text of an edit
    ```
 
