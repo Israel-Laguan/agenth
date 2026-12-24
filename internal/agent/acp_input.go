@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"strconv"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -135,12 +136,18 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 	return changed.Bytes()
 }
 
-// requestName is the same for every way to spell a string id in JSON, and
-// differs between "1" and 1.
+// requestName is the same for every way to spell an id in JSON, and differs
+// between "1" and 1.
 func requestName(id json.RawMessage) string {
-	var text *string
-	if json.Unmarshal(id, &text) == nil && text != nil {
-		return strconv.Quote(*text)
+	var value any
+	_ = json.Unmarshal(id, &value)
+	switch v := value.(type) {
+	case string:
+		return strconv.Quote(v)
+	case float64:
+		if math.Abs(v) < 1<<53 { // from there on two numbers can look the same
+			return strconv.FormatFloat(v, 'g', -1, 64)
+		}
 	}
 	return string(id)
 }

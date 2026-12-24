@@ -125,12 +125,15 @@ func TestACPCancelByRequest(t *testing.T) {
 	prompt := `{"jsonrpc":"2.0","id":%s,"method":"session/prompt","params":{"sessionId":"` + session + `","prompt":[{"type":"text","text":"x"}]}}` + "\n"
 	_, _ = fmt.Fprintf(r, prompt, `"p"`)
 	_ = r.answer(t) // it asks to run the command
-	_, _ = fmt.Fprintf(r, prompt, "2")
+	_, _ = fmt.Fprintf(r, prompt, "2.0")
 	// The first is a request, which cancels nothing. The second spells the id in another way.
 	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","id":3,"method":"$/cancel_request","params":{"requestId":2}}`+"\n")
 	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"\u0070"}}`+"\n")
-	for _, want := range []string{`"id":3,"error"`, `"id":"p","result":{"stopReason":"cancelled"`, `"id":2,"result":{"stopReason":"end_turn"`} {
-		if got := r.answer(t); !strings.Contains(got, want) {
+	_, _ = fmt.Fprintf(r, prompt, "5")
+	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":5.0}}`+"\n")
+	got := r.answer(t) + r.answer(t) + r.answer(t) + r.answer(t) // in any order
+	for _, want := range []string{`"id":3,"error"`, `"id":"p","result":{"stopReason":"cancelled"`, `"id":2.0,"result":{"stopReason":"end_turn"`, `"id":5,"result":{"stopReason":"cancelled"`} {
+		if !strings.Contains(got, want) {
 			t.Errorf("got %s, want %s", got, want)
 		}
 	}

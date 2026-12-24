@@ -21,7 +21,11 @@ import (
 
 const mcpConnectTimeout = 30 * time.Second
 
-var mcpCallTimeout = 5 * time.Minute // changed in tests
+// Changed in tests. The SDK takes up to 10 seconds to end a server of its own.
+var (
+	mcpCallTimeout  = 5 * time.Minute
+	mcpCloseTimeout = 12 * time.Second
+)
 
 // LoadMCPConfig reads the usual {"mcpServers": {"name": {...}}} JSON file.
 func LoadMCPConfig(path string) ([]acp.McpServer, error) {
@@ -108,10 +112,11 @@ func (m *mcpServer) connect(ctx context.Context) error {
 		}
 		defer context.AfterFunc(ctx, kill)()
 		cmd.Dir = m.dir
-		cmd.Env = append(childEnv(), m.mark)
+		cmd.Env = childEnv()
 		for _, e := range server.Env {
 			cmd.Env = append(cmd.Env, e.Name+"="+e.Value)
 		}
+		cmd.Env = append(cmd.Env, m.mark) // last, as the last one counts
 		cmd.Stderr = &m.stderr
 		transport = &mcp.CommandTransport{Command: cmd}
 	case m.config.Http != nil:
@@ -140,7 +145,14 @@ func (m *mcpServer) connect(ctx context.Context) error {
 func (m *mcpServer) close() error {
 	defer func() { m.stop = func() {} }() // its process number may be used again
 	defer m.stop()
-	return m.conn.Close()
+	conn, closed := m.conn, make(chan error, 1)
+	go func() { closed <- conn.Close() }()
+	select {
+	case err := <-closed:
+		return err
+	case <-time.After(mcpCloseTimeout):
+		return fmt.Errorf("MCP server %q did not close in %s", m.name, mcpCloseTimeout)
+	}
 }
 
 // call restarts a server that has ended, but only repeats a call that never

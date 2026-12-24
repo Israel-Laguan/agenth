@@ -1,7 +1,8 @@
 # Findings: how agenth's config describes a model
 
 Research and experiments of 2026-12-23, for [the spike](spike-model-config.md). agenth's code
-was not changed. A prototype on a throwaway copy ran the recommended format.
+was not changed. A prototype on a throwaway copy ran the recommended format. The format and the
+four changes for every model are in agenth since, so "today" below means before them.
 
 Evidence marks: **[T]** tested here, **[D]** official docs, **[S]** source code. Anything else says so.
 

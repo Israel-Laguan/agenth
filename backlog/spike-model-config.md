@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Type | spike: research and experiments, no change to agenth's code |
-| Status | ready |
+| Status | done: see the [findings](model-config-findings.md). What this file says about agenth is how it was before, and its claim about shared sections and the jail turned out wrong |
 | Output | `backlog/model-config-findings.md`, ending in one recommended config format |
 
 ## Question

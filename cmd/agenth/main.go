@@ -157,7 +157,11 @@ func run(ctx context.Context, args []string) error {
 
 func envLLM() (agent.LLM, error) {
 	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
-	for name, to := range map[string]*int{"AGENTH_CONTEXT_TOKENS": &llm.ContextTokens, "AGENTH_RUN_TOKENS": &llm.RunTokens} {
+	for _, name := range []string{"AGENTH_CONTEXT_TOKENS", "AGENTH_RUN_TOKENS"} {
+		to := &llm.ContextTokens
+		if name == "AGENTH_RUN_TOKENS" {
+			to = &llm.RunTokens
+		}
 		v := os.Getenv(name)
 		if v == "" {
 			continue

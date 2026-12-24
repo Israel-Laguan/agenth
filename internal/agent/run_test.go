@@ -328,6 +328,9 @@ func TestCutThinkingIsNoAnswer(t *testing.T) {
 
 // A server lasts for the session, so that later commands can use it.
 func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("needs /proc")
+	}
 	for _, command := range []string{"sleep 60 & echo $!", "sleep 60 >/dev/null 2>&1 & echo $!", "setsid sleep 60 & echo $!"} {
 		llm, _ := model(t, bashOf(command))
 		s, _ := session(t, llm)
@@ -490,6 +493,60 @@ func TestCallIsNotRepeatedAfterALostSession(t *testing.T) {
 	}
 	if out, err := run(context.Background(), json.RawMessage(`{}`)); err != nil || out != "hi\n" || calls != 2 {
 		t.Errorf("after it: %q, %v, %d calls", out, err, calls)
+	}
+}
+
+func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
+	old := mcpCloseTimeout
+	mcpCloseTimeout = 200 * time.Millisecond
+	defer func() { mcpCloseTimeout = old }()
+	server := mcp.NewServer(&mcp.Implementation{Name: "m", Version: "1"}, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	release := make(chan struct{})
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			<-release
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer web.Close()
+	s, dir := session(t, LLM{})
+	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: &acp.McpServerHttpInline{Name: "m", Url: web.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err == nil {
+			t.Error("the hanging server is not reported")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Close waits for the server")
+	}
+	close(release)
+}
+
+// A server's own environment cannot take the session's mark away.
+func TestMCPServerKeepsTheMark(t *testing.T) {
+	s, dir := session(t, LLM{})
+	env := []acp.EnvVariable{{Name: "AGENTH_SESSION", Value: "other"}}
+	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "echo $AGENTH_SESSION > mark"}, Env: env}
+	_ = s.addMCP(context.Background(), dir, "AGENTH_SESSION=mine", acp.McpServer{Stdio: server})
+	if got, err := os.ReadFile(filepath.Join(dir, "mark")); string(got) != "mine\n" {
+		t.Errorf("mark %q, %v", got, err)
+	}
+}
+
+func TestWaits(t *testing.T) {
+	for command, want := range map[string]bool{
+		"sleep 5; cat log": true, "make\nsleep 0.5": true, "sleep $n": true, `python3 -c "import time; time.sleep(5)"`: true,
+		"echo sleep": false, "cat sleep.go": false, "grep -r sleep .": false,
+	} {
+		raw, _ := json.Marshal(map[string]string{"command": command})
+		if waits.Match(raw) != want {
+			t.Errorf("%s: want %v", command, want)
+		}
 	}
 }
 

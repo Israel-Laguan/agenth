@@ -92,8 +92,9 @@ const keepsFailing = "\n\n[Every tool call has failed for several turns. Stop an
 
 const keepsRepeating = "\n\n[You are repeating earlier calls that gave the same results. If the task is done, reply with the summary and do not call a tool.]"
 
-// waits matches a command that waits, such as one that polls a slow build.
-var waits = regexp.MustCompile(`\bsleep\b`)
+// waits matches a command that waits, such as one that polls a slow build. It
+// sees the JSON of the arguments, where a new line is "\n".
+var waits = regexp.MustCompile(`sleep[\s(]+["'\\]*(\.?\d|\$)`)
 
 // tests matches a command that runs tests, and duration what makes two runs of
 // the same tests look different. Elsewhere a new duration can be progress.
