@@ -88,28 +88,49 @@ func prop(kind, description string) map[string]any {
 
 // groups are the process groups of commands that left something running.
 type groups struct {
-	ids  []int
-	mark string // for the reaper, which finds those that left their group
-}
-
-func (g *groups) add(id int) {
-	g.ids = slices.DeleteFunc(g.ids, func(id int) bool { return !running(id) }) // their numbers may be used again
-	g.ids = append(g.ids, id)
+	kills []func()
+	mark  string // for the reaper, which finds those that left their group
 }
 
 func (g *groups) kill() error {
-	for _, id := range g.ids {
-		_ = syscall.Kill(-id, syscall.SIGKILL)
+	for _, kill := range g.kills {
+		kill()
 	}
+	g.kills = nil
 	return nil
 }
 
-func running(group int) bool { return syscall.Kill(-group, 0) == nil }
+// holdGroup returns how to kill a process group later, or nil if it has ended.
+// Until then no other group can get its number: a child that has ended, but is
+// not waited for, stays a member.
+func holdGroup(id int) (kill func()) {
+	child := exec.Command("bash", "-c", ":")
+	child.Dir = "/"
+	child.Env = []string{"PATH=" + os.Getenv("PATH")}
+	// Only a group of our own terminal session can be joined.
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: id}
+	err := child.Start()
+	if err != nil && syscall.Kill(-id, 0) != nil {
+		return nil
+	}
+	return func() {
+		_ = syscall.Kill(-id, syscall.SIGKILL)
+		if err == nil {
+			_ = child.Wait()
+		}
+	}
+}
 
 const stillRuns = "\n[something this command started may still be running; it is stopped when the session ends]"
 
-// A command that ends in one of these would hide a failure before it.
-var showsOnly = regexp.MustCompile(`\|&?\s*(head|tail|tee|cat)\b[^|\\]*$`)
+var lastPipe = regexp.MustCompile(`\|&?\s*(?:head|tail|tee|cat)\b([^|\\;\n]*)[\s;]*$`)
+
+// showsOnly reports whether command ends in a pipe that would hide a failure
+// before it. After a "|" within quotes the number of quotes is odd.
+func showsOnly(command string) bool {
+	m := lastPipe.FindStringSubmatch(command)
+	return m != nil && strings.Count(m[1], "'")%2 == 0 && strings.Count(m[1], `"`)%2 == 0
+}
 
 // firstFailure ends a script like its last pipe's first failed part. 141 is
 // how a program ends when head has read enough. $? is there for a pipe after "!".
@@ -127,7 +148,7 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 	if strings.TrimSpace(args.Command) == "" {
 		return "", fmt.Errorf("%w: command is required", errBadArgs)
 	}
-	if showsOnly.MatchString(args.Command) {
+	if showsOnly(args.Command) {
 		args.Command += firstFailure
 	}
 	timeout := defaultTimeout
@@ -156,9 +177,11 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 		return out.String(), err
 	}
 	note := ""
-	if running(cmd.Process.Pid) {
-		left.add(cmd.Process.Pid)
-		note = stillRuns
+	if syscall.Kill(-cmd.Process.Pid, 0) == nil {
+		if kill := holdGroup(cmd.Process.Pid); kill != nil {
+			left.kills = append(left.kills, kill)
+			note = stillRuns
+		}
 	}
 	if errors.Is(err, exec.ErrWaitDelay) { // bash succeeded, but its output is still held open
 		err, note = nil, stillRuns

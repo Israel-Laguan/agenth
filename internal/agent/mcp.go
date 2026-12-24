@@ -77,6 +77,7 @@ type mcpServer struct {
 func (m *mcpServer) connect(ctx context.Context) error {
 	var transport mcp.Transport
 	stop := func() {}
+	hold := func() {} // once connected
 	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
 	switch {
@@ -93,6 +94,16 @@ func (m *mcpServer) connect(ctx context.Context) error {
 			kill()
 			if cmd.Process != nil { // Cancel does nothing once the server itself has ended
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		}
+		hold = func() {
+			// The SDK may wait for a server that ends by itself, which frees its number.
+			end := holdGroup(cmd.Process.Pid)
+			stop = func() {
+				kill()
+				if end != nil {
+					end()
+				}
 			}
 		}
 		defer context.AfterFunc(ctx, kill)()
@@ -121,6 +132,7 @@ func (m *mcpServer) connect(ctx context.Context) error {
 		stop()
 		return fmt.Errorf("MCP server %q: %w %s", m.name, err, strings.TrimSpace(m.stderr.String()))
 	}
+	hold()
 	m.conn, m.stop = conn, stop
 	return nil
 }

@@ -122,12 +122,14 @@ func TestACPCancelRightBehindItsPrompt(t *testing.T) {
 func TestACPCancelByRequest(t *testing.T) {
 	t.Parallel()
 	r, session := startRaw(t, newModel(t, use("bash", map[string]any{"command": "true"}), say("next")), t.TempDir())
-	prompt := `{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{"sessionId":"` + session + `","prompt":[{"type":"text","text":"x"}]}}` + "\n"
-	_, _ = fmt.Fprintf(r, prompt, 1)
+	prompt := `{"jsonrpc":"2.0","id":%s,"method":"session/prompt","params":{"sessionId":"` + session + `","prompt":[{"type":"text","text":"x"}]}}` + "\n"
+	_, _ = fmt.Fprintf(r, prompt, `"p"`)
 	_ = r.answer(t) // it asks to run the command
-	_, _ = fmt.Fprintf(r, prompt, 2)
-	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":1}}`+"\n")
-	for _, want := range []string{`"id":1,"result":{"stopReason":"cancelled"`, `"id":2,"result":{"stopReason":"end_turn"`} {
+	_, _ = fmt.Fprintf(r, prompt, "2")
+	// The first is a request, which cancels nothing. The second spells the id in another way.
+	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","id":3,"method":"$/cancel_request","params":{"requestId":2}}`+"\n")
+	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"\u0070"}}`+"\n")
+	for _, want := range []string{`"id":3,"error"`, `"id":"p","result":{"stopReason":"cancelled"`, `"id":2,"result":{"stopReason":"end_turn"`} {
 		if got := r.answer(t); !strings.Contains(got, want) {
 			t.Errorf("got %s, want %s", got, want)
 		}

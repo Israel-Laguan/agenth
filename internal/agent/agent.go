@@ -95,7 +95,9 @@ const keepsRepeating = "\n\n[You are repeating earlier calls that gave the same 
 // waits matches a command that waits, such as one that polls a slow build.
 var waits = regexp.MustCompile(`\bsleep\b`)
 
-// duration matches what makes two runs of the same tests look different.
+// tests matches a command that runs tests, and duration what makes two runs of
+// the same tests look different. Elsewhere a new duration can be progress.
+var tests = regexp.MustCompile(`(?i)test|jest|spec|check`)
 var duration = regexp.MustCompile(`\d+(\.\d+)?(ms|s)\b`)
 
 var (
@@ -255,11 +257,10 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if s.shrink(s.llm.ContextTokens * bytesPerToken) {
 			clear(seen) // the model may need the removed results again
 		}
-		used := s.Tokens - startTokens
-		out, err := s.complete(ctx, obs, used)
+		out, err := s.complete(ctx, obs, s.Tokens-startTokens)
 		for errors.Is(err, errTooLong) && s.shrink(s.size()/2) {
 			clear(seen)
-			out, err = s.complete(ctx, obs, used)
+			out, err = s.complete(ctx, obs, s.Tokens-startTokens)
 		}
 		if err != nil {
 			return "", err
@@ -344,7 +345,10 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			}
 			s.messages = append(s.messages, message{Role: "tool", ToolCallID: call.ID, Content: &result})
 			fmt.Fprintf(&turn, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
-			fmt.Fprintf(&untimed, "%q %q %q\n", call.Function.Name, call.Function.Arguments, duration.ReplaceAllString(result, ""))
+			if call.Function.Name == "bash" && tests.MatchString(string(call.Function.Arguments)) {
+				result = duration.ReplaceAllString(result, "")
+			}
+			fmt.Fprintf(&untimed, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
 		}
 		if turn.String() != last {
 			last, same = turn.String(), 1

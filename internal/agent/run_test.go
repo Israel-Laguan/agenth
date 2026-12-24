@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -153,7 +154,7 @@ func TestTooLongHistoryShrinks(t *testing.T) {
 func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	var alternating []string
 	for i := range 40 {
-		alternating = append(alternating, bashOf([]string{"echo ok 0.00$((RANDOM % 10))s", "true", "echo end"}[i%3]))
+		alternating = append(alternating, bashOf([]string{"echo tests ok 0.00$((RANDOM % 10))s", "true", "echo end"}[i%3]))
 	}
 	llm, got := model(t, alternating...)
 	s, _ := session(t, llm)
@@ -182,6 +183,17 @@ func TestBudgetStopsRetries(t *testing.T) {
 	}
 }
 
+// A retry with a shorter history counts what the failed tries before it used.
+func TestBudgetCountsTriesBeforeAShrink(t *testing.T) {
+	broken := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":40}}`
+	llm, got := model(t, bashOf("seq 9999"), broken, "413|too long", broken, broken)
+	llm.RunTokens = 150
+	s, _ := session(t, llm)
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 4 {
+		t.Errorf("err %v after %d requests and %d tokens", err, len(*got), s.Tokens)
+	}
+}
+
 // Runs that repeat calls but still get somewhere.
 func TestWorkIsNotTakenForRepeats(t *testing.T) {
 	edits := []string{bashOf("seq 9 > f")}
@@ -200,9 +212,16 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 	for i := range 14 {
 		timed = append(timed, callOf("read_file", map[string]string{"path": fmt.Sprintf("%dms.txt", i+1)}))
 	}
+	outside, err := os.MkdirTemp("", "poll") // t.TempDir has "Test" in its path
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(outside) }()
+	log := filepath.Join(outside, "log")
+	elapsed := slices.Repeat([]string{bashOf("echo >> " + log + "; echo elapsed $(wc -l < " + log + ")s"), bashOf("true")}, 14)
 	for name, calls := range map[string][]string{
-		"files named like a time": timed,
-		"edits by command":        edits, "files read again": reads, "waiting": polls,
+		"files named like a time": timed, "a status with a time": elapsed,
+		"edits by command": edits, "files read again": reads, "waiting": polls,
 		"waiting with one call": slices.Repeat(polls[:1], 6),
 		"waiting for a file":    append(slices.Repeat([]string{bashOf("sleep 0.01; cat result")}, 4), bashOf("true")),
 	} {
@@ -335,6 +354,28 @@ func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
 	}
 }
 
+// What a command left may end long before the session. Its group's number must
+// not go to another program by then, as the session kills that group.
+func TestEndedGroupKeepsItsNumber(t *testing.T) {
+	left := &groups{}
+	raw, _ := json.Marshal(map[string]string{"command": "sleep 0.1 >/dev/null 2>&1 & echo $$ $!"})
+	out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
+	var group, child int
+	if _, scanErr := fmt.Sscan(out, &group, &child); err != nil || scanErr != nil {
+		t.Fatalf("%q, %v", out, err)
+	}
+	for i := 0; alive(fmt.Sprint(child)) && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if syscall.Kill(-group, 0) != nil {
+		t.Error("the number is free before the session ends")
+	}
+	_ = left.kill()
+	if syscall.Kill(-group, 0) == nil {
+		t.Error("the number is still held after the session")
+	}
+}
+
 func alive(pid string) bool {
 	state, err := os.ReadFile("/proc/" + pid + "/stat")
 	return err == nil && !strings.Contains(string(state), ") Z ") && !strings.Contains(string(state), ") X ")
@@ -359,21 +400,27 @@ func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
 
 func TestPipesDoNotHideFailures(t *testing.T) {
 	for command, failed := range map[string]bool{
-		"false | tail -5":                    true,
-		"(echo a; exit 3) 2>&1 |& cat":       true,
-		"set -eu; true && false | tee out":   true,
-		"echo x | tail nope":                 true,
-		"! true | tail":                      true,
-		"! false | tail":                     true,  // "!" turns the status of tail
-		"yes | head -1":                      false, // stopped by head
-		"true | tail":                        false,
-		"false | tail; echo ok":              false,
-		"false | tail || true":               false,
-		"grep nope /dev/null | wc -l":        false,
-		"cat <<E\nfalse | tail\nE":           false,
-		"echo 'a | tail \\'":                 false,
-		"exit 0; false | tail":               false,
-		"for i in 1; do echo a | tail; done": false,
+		"false | tail -5":                                    true,
+		"(echo a; exit 3) 2>&1 |& cat":                       true,
+		"set -eu; true && false | tee out":                   true,
+		"echo x | tail nope":                                 true,
+		"! true | tail":                                      true,
+		"! false | tail":                                     true,  // "!" turns the status of tail
+		"yes | head -1":                                      false, // stopped by head
+		"true | tail":                                        false,
+		"false | tail; echo ok":                              false,
+		"false | tail || true":                               false,
+		"grep nope /dev/null | wc -l":                        false,
+		"cat <<E\nfalse | tail\nE":                           false,
+		"echo 'a | tail \\'":                                 false,
+		"exit 0; false | tail":                               false,
+		"for i in 1; do echo a | tail; done":                 false,
+		"! grep -q '| tail' /dev/null":                       false, // not a pipe
+		"! grep -q \"| tail 'x'\" /dev/null":                 false,
+		"if grep -q '| tail' /dev/null; then echo found; fi": false,
+		"if false | tail | grep x | head; then :; fi":        false,
+		"if ! false | tail; then echo a; fi":                 false,
+		"false | tee 'my out';\n":                            true,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": command})
 		if out, err := runBash(context.Background(), t.TempDir(), nil, &groups{}, raw); (err != nil) != failed {

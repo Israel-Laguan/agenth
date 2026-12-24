@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strconv"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -86,7 +87,7 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 		return nil
 	}
 	if json.Unmarshal(line, &msg) == nil && msg.Method == cancelRequest {
-		if r, ok := a.requests.Load(string(msg.Params["requestId"])); ok {
+		if r, ok := a.requests.Load(requestName(msg.Params["requestId"])); ok && msg.ID == nil {
 			r.(request).cancel()
 		}
 		return line // the SDK cancels other requests
@@ -113,7 +114,7 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 		meta = map[string]any{}
 	}
 	meta[cancelsKey] = s.cancels
-	meta[requestKey] = string(msg.ID)
+	meta[requestKey] = requestName(msg.ID)
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return line
@@ -130,8 +131,18 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	a.requests.Store(string(msg.ID), request{ctx, cancel})
+	a.requests.Store(requestName(msg.ID), request{ctx, cancel})
 	return changed.Bytes()
+}
+
+// requestName is the same for every way to spell a string id in JSON, and
+// differs between "1" and 1.
+func requestName(id json.RawMessage) string {
+	var text *string
+	if json.Unmarshal(id, &text) == nil && text != nil {
+		return strconv.Quote(*text)
+	}
+	return string(id)
 }
 
 // refuse answers a message that the SDK does not get to see.
