@@ -370,6 +370,10 @@ func TestEndedGroupKeepsItsNumber(t *testing.T) {
 		t.Error("the number is free before the session ends")
 	}
 	_ = left.kill()
+	// The system may take a moment to clear away the child, a member that has ended.
+	for i := 0; syscall.Kill(-group, 0) == nil && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
 	if syscall.Kill(-group, 0) == nil {
 		t.Error("the number is still held after the session")
 	}
