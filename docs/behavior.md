@@ -69,5 +69,6 @@
   counts as failed if an earlier part of that pipe did.
 - **Nothing done:** an empty answer is a failure. With `-require-change`, so is a
   run after which no file in the working directory has changed (`.git` does not
-  count, but files that commands generate do). To compare, agenth reads every
-  file there when the run starts, which can take minutes if they are many or large.
+  count, but files that commands generate do). To compare, agenth reads the
+  files there, except `.git`, when the run starts. That includes ignored folders,
+  such as dependencies, so it can take minutes.
