@@ -5,6 +5,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -30,7 +31,8 @@ Usage:
 Options:
   -profile name use this profile from ~/.agenth/config.json for the model; the
                 AGENTH_ variables marked * are then ignored
-  -model name   model to use, instead of the profile's or AGENTH_MODEL
+  -model name   model to use, instead of the profile's or AGENTH_MODEL; with
+                -profile, also a name under the profile's "models"
   -C dir        working directory for -p and -f (default ".")
   -mcp file     JSON file with "mcpServers" to connect
   -net          give sandboxed commands network access
@@ -46,6 +48,8 @@ Environment:
   AGENTH_BASE_URL * OpenAI-compatible API (default https://api.openai.com/v1)
   AGENTH_CONTEXT_TOKENS *
                     drop old tool results past about this size (default 100000)
+  AGENTH_RUN_TOKENS *
+                    stop a run once it has used this many tokens (default: no limit)
   AGENTH_PASS_ENV   more variables commands may see, as A,B (others are hidden)
 
 With -p and -f, commands run without asking, in a bubblewrap sandbox (Linux):
@@ -101,14 +105,17 @@ func run(ctx context.Context, args []string) error {
 	var llm agent.LLM
 	var err error
 	if set["profile"] {
-		llm, err = agent.LoadProfile(*profile)
+		var note string
+		if llm, note, err = agent.LoadProfile(*profile, *model); note != "" {
+			status("%s", note)
+		}
 	} else {
 		llm, err = envLLM()
+		llm.Model = cmp.Or(*model, llm.Model)
 	}
 	if err != nil {
 		return err
 	}
-	llm.Model = cmp.Or(*model, llm.Model)
 	llm.BaseURL = cmp.Or(llm.BaseURL, agent.DefaultBaseURL)
 	llm.ContextTokens = cmp.Or(llm.ContextTokens, agent.DefaultContextTokens)
 	if llm.Model == "" {
@@ -131,7 +138,7 @@ func run(ctx context.Context, args []string) error {
 		if set["require-change"] {
 			return errors.New("-require-change needs -p or -f")
 		}
-		status("ready, waiting for ACP on stdin (model %s)", llm.Model)
+		status("ready, waiting for ACP on stdin (model %s)", describe(llm))
 		agent.ServeACP(ctx, llm, servers, os.Stdin, os.Stdout)
 		return nil
 	}
@@ -150,12 +157,20 @@ func run(ctx context.Context, args []string) error {
 
 func envLLM() (agent.LLM, error) {
 	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
-	if v := os.Getenv("AGENTH_CONTEXT_TOKENS"); v != "" {
+	for _, name := range []string{"AGENTH_CONTEXT_TOKENS", "AGENTH_RUN_TOKENS"} {
+		to := &llm.ContextTokens
+		if name == "AGENTH_RUN_TOKENS" {
+			to = &llm.RunTokens
+		}
+		v := os.Getenv(name)
+		if v == "" {
+			continue
+		}
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			return llm, fmt.Errorf("AGENTH_CONTEXT_TOKENS must be a positive number, not %q", v)
+			return llm, fmt.Errorf("%s must be a positive number, not %q", name, v)
 		}
-		llm.ContextTokens = n
+		*to = n
 	}
 	return llm, nil
 }
@@ -166,8 +181,8 @@ func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt stri
 		return err
 	}
 	defer func() { _ = s.Close() }()
-	status("working (model %s)", llm.Model)
-	reply, err := s.Run(ctx, prompt, agent.Observer{})
+	status("working (model %s)", describe(llm))
+	reply, err := s.Run(ctx, prompt, agent.Observer{Retry: func(text string) { status("%s", text) }})
 	if reply != "" {
 		fmt.Println(reply)
 	}
@@ -176,6 +191,15 @@ func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt stri
 	}
 	status("done (%d turns, %d tokens)", s.Turns, s.Tokens)
 	return nil
+}
+
+// describe shows the params too, as an API may ignore a misspelled one in silence.
+func describe(llm agent.LLM) string {
+	if len(llm.Params) == 0 {
+		return llm.Model
+	}
+	params, _ := json.Marshal(llm.Params) // it was read as JSON
+	return fmt.Sprintf("%s, params %s", llm.Model, params)
 }
 
 func status(format string, args ...any) {

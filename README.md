@@ -77,6 +77,42 @@ it holds keys) and pick one with `agenth -profile strong -p "..."`:
 A profile with a key needs a `base_url`. `-model` overrides the profile's model. The model settings in the environment
 are ignored with `-profile`, so a key never goes to another profile's URL.
 
+### Settings per model
+
+`params` holds more fields for the request, such as output limits and thinking.
+They differ between APIs, so agenth sends them as they are. `models` gives one
+model its own settings, under its id or under a name you choose:
+
+```json
+{
+  "profiles": {
+    "openrouter": {
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "your-key",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "context_tokens": 200000,
+      "params": { "max_tokens": 16000 },
+      "models": {
+        "quick": {
+          "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+          "params": { "max_tokens": 16000, "reasoning": { "enabled": false } }
+        }
+      }
+    }
+  }
+}
+```
+
+`agenth -profile openrouter -model quick` uses the same model without thinking.
+
+- The `params`, `context_tokens` and `run_tokens` of an entry replace the profile's. They are
+  never merged, so repeat what you want to keep. `"params": {}` means none.
+- A model that is not listed gets the profile's settings.
+- `model`, `messages`, `tools`, `stream` and `n` cannot be in `params`.
+- Many APIs ignore a misspelled field in `params` without an error. agenth prints
+  the params in use when it starts, so check them there.
+- Thinking usually counts towards the output limit, so leave room for it.
+
 ## Use it from agentd
 
 1. Put `agenth` on the `PATH` agentd runs with, or set the agent's `executable`.
@@ -126,9 +162,31 @@ env:
 tools: { content_fields: [new] }
 ```
 
+To give a local model `params`, let agentd write a profile instead of using `env`:
+
+```yaml
+args: [-profile, local]
+files:
+  - path: .agenth/config.json
+    json:
+      profiles:
+        local:
+          base_url: "{{model_url}}/v1"
+          model: "{{model}}"
+          context_tokens: 30000
+          params: { max_tokens: 4096 }
+```
+
 agentd picks an agent by stage and by whether the task changes files, so all its
 projects share these routes. The other fields are in agentd's
 [adapter guide](https://github.com/Israel-Laguan/agentd/blob/main/docs/acp-adapters.md).
+
+Two things to know about agentd today:
+
+- It refuses the tools of every MCP server but its own, so `-mcp` in `args` does not help.
+- Without the fix for A1 in the [findings](backlog/stress-test-findings.md#under-agentd), it accepts
+  every task the model reports as `completed`, also if agenth says at the end that the last
+  command failed or that it stopped the run. With it, such a task goes to a person.
 
 ## How it behaves
 
@@ -137,18 +195,45 @@ projects share these routes. The other fields are in agentd's
 - **Tools:** `bash`, `read_file`, `write_file`, `edit_file`, plus those of the MCP servers.
 - **MCP:** stdio and streamable HTTP servers, from `-mcp file.json` (the usual
   `{"mcpServers": {...}}` format) or from the ACP parent in `session/new`.
-- **ACP:** the parent sends prompts, gets the text and tool calls as updates,
-  and can cancel. It is asked before every tool except `read_file`. Each prompt
-  reports its token usage, if the model API does.
+- **ACP:** the parent sends prompts, gets the text, thinking and tool calls as
+  updates, and can cancel. A prompt sent while another runs waits for it. The parent is
+  asked before every tool except `read_file`. Each prompt reports its token
+  usage, if the model API does.
 - **Limits:** a run stops after 100 turns, when the same calls give the same
-  results 3 times in a row, or when every tool call fails for 10 turns in a row
-  (the model is warned after 5). An MCP call may take 5 minutes.
+  results 3 times in a row, when it keeps going back to earlier calls that give the
+  same results, or when every tool call fails for 10 turns in a row. For the last two
+  the model is warned after 5. Going back to a call after a file changed is not a
+  repeat, and neither is a command with `sleep`, so work and waiting go on.
+  An MCP call may take 5 minutes.
+- **MCP failures:** a server that does not start ends the session, so that a task never
+  runs without its tools. One that ends later is started again at the next call. The
+  call it ended in is not repeated, as it may have done its work.
+- **Token budget:** `run_tokens` in the profile, or `AGENTH_RUN_TOKENS`, stops a run
+  before the next request once it has used that many tokens, input included. There
+  is no limit by default, and no effect if the API reports no usage.
 - **Context:** old tool results are dropped once the history passes about
   `context_tokens` in the profile, or `AGENTH_CONTEXT_TOKENS` (default 100000).
-  Set it below your model's context size.
+  If that is not enough, the results of the latest turn are cut in the middle. Set it
+  below your model's context size. If the API still says the history is too long,
+  agenth shortens it and asks again.
+- **Cut replies:** if a reply reaches the output token limit, none of its tool
+  calls run, as one could hold half a file. The model is told to make smaller calls.
+- **Broken replies:** a reply that holds an error, or is not JSON at all, is tried again,
+  like a server error. Each retry is shown on stderr, and over ACP as a thought. A reply
+  that a content filter stopped ends the run (`refusal` over ACP), and the session
+  forgets that prompt. Files it changed stay changed, and the model is told so in the
+  next prompt.
+- **Thinking:** a model's thinking is sent back with the history, as some APIs
+  require. It counts towards the context.
 - **Failed commands:** if the last command failed when the model says it is done,
   it is sent back once to fix that or explain it. If the last command still
-  failed after that, the reply is printed but the exit code is 1.
+  failed after that, the reply is printed but the exit code is 1. Over ACP, a last
+  message says so. A command that ends in a pipe to `head`, `tail`, `tee` or `cat`
+  counts as failed if an earlier part of that pipe did.
+- **Background commands:** over ACP and with `-no-sandbox`, what a command leaves running
+  is stopped when the session ends, even if it used `setsid` or agenth was killed with
+  `kill -9`. Only a process that also cleared its environment is missed, and on macOS
+  one that left its process group. In the sandbox it ends with the command.
 - **Nothing done:** an empty answer is a failure. With `-require-change`, so is a
   run after which no file in the working directory has changed (`.git` does not
   count, but files that commands generate do).

@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -22,38 +24,89 @@ func configPath() (string, error) {
 	return filepath.Join(home, ".agenth", "config.json"), err
 }
 
-// LoadProfile reads one model setup from ~/.agenth/config.json.
-func LoadProfile(name string) (LLM, error) {
+// settings can be given for a whole profile, and again for one of its models.
+type settings struct {
+	Model         string                     `json:"model"`
+	ContextTokens int                        `json:"context_tokens"`
+	RunTokens     *int                       `json:"run_tokens"` // 0 is no limit, also where the profile has one
+	Params        map[string]json.RawMessage `json:"params"`     // copied into the request body
+}
+
+// ownFields are the request fields agenth sets or depends on.
+var ownFields = []string{"model", "messages", "tools", "stream", "n"}
+
+func (s settings) check() error {
+	if s.ContextTokens < 0 {
+		return errors.New("context_tokens must be a positive number")
+	}
+	if s.RunTokens != nil && *s.RunTokens < 0 {
+		return errors.New("run_tokens must be a positive number")
+	}
+	for _, f := range ownFields {
+		if _, ok := s.Params[f]; ok {
+			return fmt.Errorf("params cannot set %q, agenth does", f)
+		}
+	}
+	return nil
+}
+
+// LoadProfile reads one model setup from ~/.agenth/config.json. model, if set,
+// replaces the profile's own: a name under its "models", or any the API knows.
+// The note, if any, is for the user.
+func LoadProfile(name, model string) (llm LLM, note string, err error) {
 	path, err := configPath()
 	if err != nil {
-		return LLM{}, err
+		return LLM{}, "", err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return LLM{}, err
+		return LLM{}, "", err
 	}
 	var cfg struct {
 		Profiles map[string]struct {
-			BaseURL       string `json:"base_url"`
-			Model         string `json:"model"`
-			APIKey        string `json:"api_key"`
-			ContextTokens int    `json:"context_tokens"`
+			BaseURL string `json:"base_url"`
+			APIKey  string `json:"api_key"`
+			settings
+			Models map[string]settings `json:"models"`
 		} `json:"profiles"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields() // a misspelled base_url would send the key to the default API
 	if err := dec.Decode(&cfg); err != nil {
-		return LLM{}, fmt.Errorf("%s: %w", path, err)
+		return LLM{}, "", fmt.Errorf("%s: %w", path, err)
 	}
 	p, ok := cfg.Profiles[name]
 	if !ok {
-		return LLM{}, fmt.Errorf("%s has no profile %q, only: %s", path, name, strings.Join(slices.Sorted(maps.Keys(cfg.Profiles)), ", "))
+		return LLM{}, "", fmt.Errorf("%s has no profile %q, only: %s", path, name, strings.Join(slices.Sorted(maps.Keys(cfg.Profiles)), ", "))
 	}
 	if p.APIKey != "" && p.BaseURL == "" {
-		return LLM{}, fmt.Errorf("%s: profile %q has an api_key but no base_url to send it to", path, name)
+		return LLM{}, "", fmt.Errorf("%s: profile %q has an api_key but no base_url to send it to", path, name)
 	}
-	if p.ContextTokens < 0 {
-		return LLM{}, fmt.Errorf("%s: profile %q: context_tokens must be a positive number", path, name)
+	if err := p.check(); err != nil {
+		return LLM{}, "", fmt.Errorf("%s: profile %q: %w", path, name, err)
 	}
-	return LLM{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model, ContextTokens: p.ContextTokens}, nil
+	for key, m := range p.Models {
+		if err := m.check(); err != nil {
+			return LLM{}, "", fmt.Errorf("%s: profile %q: model %q: %w", path, name, key, err)
+		}
+	}
+	use := p.settings
+	use.Model = cmp.Or(model, p.Model)
+	if m, ok := p.Models[use.Model]; ok {
+		use.Model = cmp.Or(m.Model, use.Model)
+		use.ContextTokens = cmp.Or(m.ContextTokens, use.ContextTokens)
+		if m.RunTokens != nil {
+			use.RunTokens = m.RunTokens
+		}
+		if m.Params != nil {
+			use.Params = m.Params // replaces, never merges
+		}
+	} else if len(p.Models) > 0 && use.Model != p.Model {
+		note = fmt.Sprintf("profile %q does not list model %q, so it gets the profile's own settings", name, use.Model)
+	}
+	llm = LLM{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: use.Model, ContextTokens: use.ContextTokens, Params: use.Params}
+	if use.RunTokens != nil {
+		llm.RunTokens = *use.RunTokens
+	}
+	return llm, note, nil
 }

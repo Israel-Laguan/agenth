@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -25,19 +26,26 @@ const (
 	maxTimeout     = 30 * time.Minute
 )
 
-// builtinTools runs bash in box, or directly when box is nil.
-func builtinTools(root *os.Root, dir string, box *sandbox) []Tool {
+// builtinTools runs bash in box, or directly when box is nil. What bash leaves
+// running goes into left.
+func builtinTools(root *os.Root, dir string, box *sandbox, left *groups) []Tool {
+	servers := " To start a server, add & and send its output to a file; it runs until the session ends."
+	if box != nil {
+		servers = " Whatever it starts in the background ends with it."
+	}
 	return []Tool{
 		{
 			Name:        "bash",
 			Title:       "bash",
-			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept.",
+			Description: "Run a bash command in the working directory. Returns stdout and stderr together; only the last 30000 bytes are kept." + servers,
 			Schema: object([]string{"command"}, map[string]any{
 				"command":         prop("string", "The command to run"),
 				"timeout_seconds": prop("integer", "Kill the command after this long (default 120, max 1800)"),
 			}),
 			Kind: acp.ToolKindExecute,
-			Run:  func(ctx context.Context, args json.RawMessage) (string, error) { return runBash(ctx, dir, box, args) },
+			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+				return runBash(ctx, dir, box, left, args)
+			},
 		},
 		{
 			Name:        "read_file",
@@ -78,17 +86,89 @@ func prop(kind, description string) map[string]any {
 	return map[string]any{"type": kind, "description": description}
 }
 
-func runBash(ctx context.Context, dir string, box *sandbox, raw json.RawMessage) (string, error) {
+// groups are the process groups of commands that left something running.
+type groups struct {
+	kills []func()
+	mark  string // for the reaper, which finds those that left their group
+}
+
+func (g *groups) kill() error {
+	for _, kill := range g.kills {
+		kill()
+	}
+	g.kills = nil
+	return nil
+}
+
+// holdGroup returns how to kill a process group later, or nil if it cannot be
+// held, mostly because it has ended.
+// Until then no other group can get its number: a child that has ended, but is
+// not waited for, stays a member.
+func holdGroup(id int) (kill func()) {
+	child := exec.Command("bash", "-c", ":")
+	child.Dir = "/"
+	child.Env = []string{"PATH=" + os.Getenv("PATH")}
+	// Only a group of our own terminal session can be joined.
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: id}
+	if child.Start() != nil {
+		return nil
+	}
+	return func() {
+		_ = syscall.Kill(-id, syscall.SIGKILL)
+		_ = child.Wait()
+	}
+}
+
+const stillRuns = "\n[something this command started may still be running; it is stopped when the session ends]"
+
+var lastPipe = regexp.MustCompile(`\|&?\s*(?:head|tail|tee|cat)\b[^|\\;\n]*[\s;]*$`)
+
+// showsOnly reports whether command ends in a pipe that would hide a failure
+// before it, and not in one within quotes. A quote that is open there but never
+// closed is only an apostrophe, in a comment or a here-document.
+// shortcut: this is no shell parser, so rare scripts are judged wrongly, such
+// as one with an escaped apostrophe in a $'string'; use one when that matters.
+func showsOnly(command string) bool {
+	at := lastPipe.FindStringIndex(command)
+	if at == nil {
+		return false
+	}
+	var quote byte
+	for i := 0; i < at[0]; i++ {
+		switch c := command[i]; {
+		case c == '\\' && quote != '\'':
+			i++
+		case c == quote:
+			quote = 0
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		}
+	}
+	return quote == 0 || strings.IndexByte(command[at[0]:], quote) < 0
+}
+
+// firstFailure ends a script like its last pipe's first failed part. 141 is
+// how a program ends when head has read enough. $? is there for a pipe after "!".
+const firstFailure = `
+for s in "${PIPESTATUS[@]}" $?; do [ $s = 0 ] || [ $s = 141 ] || exit $s; done`
+
+func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw json.RawMessage) (string, error) {
 	var args struct {
-		Command string `json:"command"`
-		Timeout int    `json:"timeout_seconds"`
+		Command string      `json:"command"`
+		Timeout json.Number `json:"timeout_seconds"` // models also send "30" and 30.0
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", errBadArgs, err)
+	}
+	if strings.TrimSpace(args.Command) == "" {
+		return "", fmt.Errorf("%w: command is required", errBadArgs)
+	}
+	if showsOnly(args.Command) {
+		args.Command += firstFailure
 	}
 	timeout := defaultTimeout
-	if args.Timeout > 0 {
-		timeout = time.Duration(min(args.Timeout, int(maxTimeout.Seconds()))) * time.Second
+	if seconds, _ := args.Timeout.Float64(); seconds > 0 {
+		timeout = time.Duration(min(seconds, maxTimeout.Seconds()) * float64(time.Second))
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -97,7 +177,7 @@ func runBash(ctx context.Context, dir string, box *sandbox, raw json.RawMessage)
 		cmd = box.command(ctx, args.Command)
 	}
 	cmd.Dir = dir
-	cmd.Env = bashEnv()
+	cmd.Env = append(bashEnv(), left.mark)
 	// Own process group, so a timeout or cancel also kills what bash started.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -108,7 +188,25 @@ func runBash(ctx context.Context, dir string, box *sandbox, raw json.RawMessage)
 	if ctx.Err() == context.DeadlineExceeded {
 		err = fmt.Errorf("killed after %s", timeout)
 	}
-	return out.String(), err
+	if ctx.Err() != nil || cmd.Process == nil {
+		return out.String(), err
+	}
+	note := ""
+	if syscall.Kill(-cmd.Process.Pid, 0) == nil {
+		if kill := holdGroup(cmd.Process.Pid); kill != nil {
+			left.kills = append(left.kills, kill)
+			note = stillRuns
+		} else if syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) == nil { // later the number may not be its own
+			note = "\n[something this command started was stopped, as agenth could not keep track of it]"
+		}
+	}
+	if errors.Is(err, exec.ErrWaitDelay) { // bash succeeded, but its output is still held open
+		err = nil
+		if note == "" {
+			note = stillRuns
+		}
+	}
+	return out.String() + note, err
 }
 
 func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
@@ -190,6 +288,9 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	}
 	if args.Old == "" || args.New == nil {
 		return "", errors.New("old and new are required, and old cannot be empty")
+	}
+	if args.Old == *args.New {
+		return "", errors.New("old and new are the same, so nothing would change")
 	}
 	path := relative(dir, args.Path)
 	if err := checkRegular(root, path); err != nil {
