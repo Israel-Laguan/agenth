@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -379,6 +380,30 @@ func TestEndedGroupKeepsItsNumber(t *testing.T) {
 	}
 }
 
+// Without a hold on its number, the group is killed while the number is still its own.
+func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("needs bash")
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	left := &groups{}
+	raw, _ := json.Marshal(map[string]string{"command": "/bin/rm " + bin + "/bash; /bin/sleep 60 >/dev/null 2>&1 & echo $!"})
+	out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
+	pid, _, _ := strings.Cut(out, "\n")
+	for i := 0; alive(pid) && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil || alive(pid) || len(left.kills) != 0 || !strings.Contains(out, "was stopped") {
+		t.Errorf("%q, %v, alive %v, %d kept", out, err, alive(pid), len(left.kills))
+	}
+	_ = left.kill()
+}
+
 func alive(pid string) bool {
 	state, err := os.ReadFile("/proc/" + pid + "/stat")
 	return err == nil && !strings.Contains(string(state), ") Z ") && !strings.Contains(string(state), ") X ")
@@ -423,6 +448,10 @@ func TestPipesDoNotHideFailures(t *testing.T) {
 		"if grep -q '| tail' /dev/null; then echo found; fi": false,
 		"if false | tail | grep x | head; then :; fi":        false,
 		"if ! false | tail; then echo a; fi":                 false,
+		"! grep -q '| tail'\"'\" /dev/null":                  false,
+		"# don't\nfalse | tail":                              true,
+		"cat <<E\ndon't\nE\nfalse | tail":                    true,
+		"echo \"it's\"; false | tail":                        true,
 		"false | tee 'my out';\n":                            true,
 	} {
 		raw, _ := json.Marshal(map[string]string{"command": command})

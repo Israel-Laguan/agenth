@@ -100,7 +100,8 @@ func (g *groups) kill() error {
 	return nil
 }
 
-// holdGroup returns how to kill a process group later, or nil if it has ended.
+// holdGroup returns how to kill a process group later, or nil if it cannot be
+// held, mostly because it has ended.
 // Until then no other group can get its number: a child that has ended, but is
 // not waited for, stays a member.
 func holdGroup(id int) (kill func()) {
@@ -109,27 +110,39 @@ func holdGroup(id int) (kill func()) {
 	child.Env = []string{"PATH=" + os.Getenv("PATH")}
 	// Only a group of our own terminal session can be joined.
 	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: id}
-	err := child.Start()
-	if err != nil && syscall.Kill(-id, 0) != nil {
+	if child.Start() != nil {
 		return nil
 	}
 	return func() {
 		_ = syscall.Kill(-id, syscall.SIGKILL)
-		if err == nil {
-			_ = child.Wait()
-		}
+		_ = child.Wait()
 	}
 }
 
 const stillRuns = "\n[something this command started may still be running; it is stopped when the session ends]"
 
-var lastPipe = regexp.MustCompile(`\|&?\s*(?:head|tail|tee|cat)\b([^|\\;\n]*)[\s;]*$`)
+var lastPipe = regexp.MustCompile(`\|&?\s*(?:head|tail|tee|cat)\b[^|\\;\n]*[\s;]*$`)
 
 // showsOnly reports whether command ends in a pipe that would hide a failure
-// before it. After a "|" within quotes the number of quotes is odd.
+// before it, and not in one within quotes. A quote that is open there but never
+// closed is only an apostrophe, in a comment or a here-document.
 func showsOnly(command string) bool {
-	m := lastPipe.FindStringSubmatch(command)
-	return m != nil && strings.Count(m[1], "'")%2 == 0 && strings.Count(m[1], `"`)%2 == 0
+	at := lastPipe.FindStringIndex(command)
+	if at == nil {
+		return false
+	}
+	var quote byte
+	for i := 0; i < at[0]; i++ {
+		switch c := command[i]; {
+		case c == '\\' && quote != '\'':
+			i++
+		case c == quote:
+			quote = 0
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		}
+	}
+	return quote == 0 || strings.IndexByte(command[at[0]:], quote) < 0
 }
 
 // firstFailure ends a script like its last pipe's first failed part. 141 is
@@ -181,6 +194,8 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 		if kill := holdGroup(cmd.Process.Pid); kill != nil {
 			left.kills = append(left.kills, kill)
 			note = stillRuns
+		} else if syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) == nil { // later the number may not be its own
+			note = "\n[something this command started was stopped, as agenth could not keep track of it]"
 		}
 	}
 	if errors.Is(err, exec.ErrWaitDelay) { // bash succeeded, but its output is still held open
