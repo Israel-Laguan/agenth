@@ -15,6 +15,7 @@
 ## Tools and MCP
 
 - **Tools:** `bash`, `read_file`, `write_file`, `edit_file`, plus those of the MCP servers.
+  `edit_file` takes files of up to 10 MB.
 - **MCP:** stdio and streamable HTTP servers, from `-mcp file.json` (the usual
   `{"mcpServers": {...}}` format) or from the ACP parent in `session/new`.
 - **MCP failures:** a server that does not start ends the session, so that a task never

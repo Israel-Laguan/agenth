@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
@@ -23,21 +24,43 @@ func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	return ReadText(root, relative(dir, args.Path))
 }
 
-// checkRegular refuses pipes and devices, which could block forever when opened.
-func checkRegular(root *os.Root, path string) error {
-	info, err := root.Stat(path)
-	if err == nil && !info.Mode().IsRegular() {
-		err = fmt.Errorf("%s is not a regular file", path)
+// maxEdit is how large a file edit_file takes, as it holds the file in memory.
+const maxEdit = 10 << 20
+
+// openRegular refuses pipes and devices. It looks at what it has opened, as a
+// background command can swap the file, and never waits for a pipe's other end.
+func openRegular(root *os.Root, path string, flag int) (*os.File, os.FileInfo, error) {
+	notRegular := fmt.Errorf("%s is not a regular file", path)
+	f, err := root.OpenFile(path, flag|syscall.O_NONBLOCK, 0o644)
+	if errors.Is(err, syscall.ENXIO) { // a pipe that nobody reads, or a socket
+		return nil, nil, notRegular
 	}
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = notRegular
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+// overwrite replaces all that f holds.
+func overwrite(f *os.File, text string) error {
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err := f.WriteAt([]byte(text), 0)
 	return err
 }
 
 // ReadText returns up to maxOutput bytes of a file.
 func ReadText(root *os.Root, path string) (string, error) {
-	if err := checkRegular(root, path); err != nil {
-		return "", err
-	}
-	f, err := root.Open(path)
+	f, _, err := openRegular(root, path, os.O_RDONLY)
 	if err != nil {
 		return "", err
 	}
@@ -64,18 +87,20 @@ func writeFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", fmt.Errorf("content is required")
 	}
 	path := relative(dir, args.Path)
-	if err := checkRegular(root, path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	// read_file and bash cut their output at maxOutput, so the model has not seen
-	// such a file whole and would delete the rest.
-	if info, err := root.Stat(path); err == nil && info.Size() > maxOutput {
-		return "", errors.New("refused: the file is too large to have been read whole; change it with edit_file or bash")
-	}
 	if err := root.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	if err := root.WriteFile(path, []byte(*args.Content), 0o644); err != nil {
+	f, info, err := openRegular(root, path, os.O_WRONLY|os.O_CREATE)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	// read_file and bash cut their output at maxOutput, so the model has not seen
+	// such a file whole and would delete the rest.
+	if info.Size() > maxOutput {
+		return "", errors.New("refused: the file is too large to have been read whole; change it with edit_file or bash")
+	}
+	if err := errors.Join(overwrite(f, *args.Content), f.Close()); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("wrote %d bytes", len(*args.Content)), nil
@@ -97,12 +122,17 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", errors.New("old and new are the same, so nothing would change")
 	}
 	path := relative(dir, args.Path)
-	if err := checkRegular(root, path); err != nil {
-		return "", err
-	}
-	data, err := root.ReadFile(path)
+	f, _, err := openRegular(root, path, os.O_RDWR)
 	if err != nil {
 		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxEdit+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxEdit {
+		return "", errors.New("refused: the file is larger than 10 MB; change it with bash")
 	}
 	old := []byte(args.Old)
 	at := bytes.Index(data, old)
@@ -113,7 +143,7 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		return "", errors.New("the old text occurs more than once; include more of the text around it")
 	}
 	out := string(data[:at]) + *args.New + string(data[at+len(old):])
-	if err := root.WriteFile(path, []byte(out), 0o644); err != nil {
+	if err := errors.Join(overwrite(f, out), f.Close()); err != nil {
 		return "", err
 	}
 	return "edited", nil
