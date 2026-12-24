@@ -333,7 +333,7 @@ model, a scripted task looked for the real home, `.env`, `~/.agentd` and host pr
 
 In no case was a process left. In agentd the jail does that: it ends with the session. agenth's own reaper runs there too, but its effect cannot be told apart.
 
-**Findings in agentd.** A1 and A6 were fixed after this test, in agentd's branch `fix/acp-unverified-reports`, not merged yet. The rest is open.
+**Findings in agentd.** A1 and A6 were fixed after this test, in Israel-Laguan/agentd#210, merged on 2026-12-24. The rest is open.
 
 - **A1, high: unverified work counts as done.** The model reports `completed`, and then agenth says "not verified", as the last command failed. agentd: `COMPLETED`.
   The same after the repeat check, the turn limit, the token budget, a refusal and a cut reply. agentd reads only the model's report, and of the
