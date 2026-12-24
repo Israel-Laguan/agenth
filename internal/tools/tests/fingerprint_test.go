@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -20,13 +21,14 @@ func TestFingerprint(t *testing.T) {
 		}
 	}
 	run("umask 022; echo one > f; echo two > g; mkdir .git")
-	last := s.Fingerprint()
+	last := s.Fingerprint(context.Background())
 	for _, c := range []struct {
 		command string
 		changed bool
 	}{
 		{"cat f", false},
 		{"echo x > .git/log", false},
+		{"chmod 644 g", false}, // it had that mode, and the content is known from the start
 		{"echo 1 > f", true},
 		{"touch -r f ref; echo 2 > f; touch -r ref f; rm ref", true}, // same size and mtime
 		{"touch -r f ref; echo 3 > f; touch -r ref f; rm ref", true},
@@ -42,7 +44,7 @@ func TestFingerprint(t *testing.T) {
 		{"true", false},
 	} {
 		run(c.command)
-		now := s.Fingerprint()
+		now := s.Fingerprint(context.Background())
 		if (now != last) != c.changed {
 			t.Errorf("%s: changed %v", c.command, now != last)
 		}
@@ -51,9 +53,21 @@ func TestFingerprint(t *testing.T) {
 
 	// Seen halfway with another time, it is still not what it was at first.
 	run("touch -r f .git/ref; echo 4 > f")
-	s.Fingerprint()
+	s.Fingerprint(context.Background())
 	run("echo 5 > f; touch -r .git/ref f")
-	if s.Fingerprint() == last {
+	if s.Fingerprint(context.Background()) == last {
 		t.Error("a change with a check in between is missed")
+	}
+
+	// One that was cancelled says nothing, and leaves what is known as it was.
+	last = s.Fingerprint(context.Background())
+	run("chmod 600 f")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := s.Fingerprint(ctx); got != "" {
+		t.Errorf("cancelled: %q", got)
+	}
+	if s.Fingerprint(context.Background()) != last {
+		t.Error("a cancelled check counts as a change")
 	}
 }
