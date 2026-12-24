@@ -81,7 +81,6 @@ type mcpServer struct {
 func (m *mcpServer) connect(ctx context.Context) error {
 	var transport mcp.Transport
 	stop := func() {}
-	hold := func() error { return nil } // once connected
 	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
 	switch {
@@ -94,24 +93,6 @@ func (m *mcpServer) connect(ctx context.Context) error {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		cmd.WaitDelay = 2 * time.Second
-		stop = func() {
-			kill()
-			if cmd.Process != nil { // Cancel does nothing once the server itself has ended
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
-		}
-		hold = func() error {
-			// The SDK may wait for a server that ends by itself, which frees its number.
-			end := holdGroup(cmd.Process.Pid)
-			if end == nil {
-				return errors.New("agenth cannot start a process to keep track of it")
-			}
-			stop = func() {
-				kill()
-				end()
-			}
-			return nil
-		}
 		defer context.AfterFunc(ctx, kill)()
 		cmd.Dir = m.dir
 		cmd.Env = childEnv()
@@ -120,7 +101,12 @@ func (m *mcpServer) connect(ctx context.Context) error {
 		}
 		cmd.Env = append(cmd.Env, m.mark) // last, as the last one counts
 		cmd.Stderr = &m.stderr
-		transport = &mcp.CommandTransport{Command: cmd}
+		held := &heldTransport{CommandTransport: mcp.CommandTransport{Command: cmd}, end: func() {}}
+		stop = func() {
+			kill()
+			held.end()
+		}
+		transport = held
 	case m.config.Http != nil:
 		server := m.config.Http
 		m.name = server.Name
@@ -135,17 +121,35 @@ func (m *mcpServer) connect(ctx context.Context) error {
 	if ctx.Err() == context.DeadlineExceeded {
 		err = fmt.Errorf("no answer after %s", mcpConnectTimeout)
 	}
-	if err == nil {
-		if err = hold(); err != nil {
-			defer func() { _ = conn.Close() }() // after stop, as it frees the number
-		}
-	}
 	if err != nil {
 		stop()
 		return fmt.Errorf("MCP server %q: %w %s", m.name, err, strings.TrimSpace(m.stderr.String()))
 	}
 	m.conn, m.stop = conn, stop
 	return nil
+}
+
+// heldTransport holds the server's process group from its start, as the SDK
+// waits for a server that ends, which would free the group's number.
+type heldTransport struct {
+	mcp.CommandTransport
+	end func() // kills the group
+}
+
+func (t *heldTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.CommandTransport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	group := t.Command.Process.Pid
+	end := holdGroup(group)
+	if end == nil {
+		_ = syscall.Kill(-group, syscall.SIGKILL) // before Close, which frees the number
+		_ = conn.Close()
+		return nil, errors.New("agenth cannot start a process to keep track of it")
+	}
+	t.end = end
+	return conn, nil
 }
 
 func (m *mcpServer) close() error {

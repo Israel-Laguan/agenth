@@ -382,7 +382,15 @@ func TestEndedGroupKeepsItsNumber(t *testing.T) {
 
 // Without a hold on its number, the group is killed while the number is still its own.
 func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
-	bin := onlyBash(t)
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("needs bash")
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 	left := &groups{}
 	raw, _ := json.Marshal(map[string]string{"command": "/bin/rm " + bin + "/bash; /bin/sleep 60 >/dev/null 2>&1 & echo $!"})
 	out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
@@ -397,14 +405,45 @@ func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
 }
 
 func TestMCPServerThatCannotBeHeldIsRefused(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("needs bash")
+	}
 	s, dir := session(t, LLM{})
-	script := "/bin/rm " + onlyBash(t) + `/bash; /bin/sleep 60 >/dev/null 2>&1 & echo $! > pid
-read -r _
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"m","version":"1"}}}'
-while read -r _; do :; done`
-	err := s.addMCP(context.Background(), dir, "", acp.McpServer{Stdio: &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", script}}})
+	t.Setenv("PATH", t.TempDir())
+	cmd := exec.Command(bash, "-c", "read -r _")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if _, err := (&heldTransport{CommandTransport: mcp.CommandTransport{Command: cmd}}).Connect(context.Background()); err == nil || cmd.ProcessState == nil {
+		t.Errorf("err %v, server %v", err, cmd.ProcessState)
+	}
+	err = s.addMCP(context.Background(), dir, "", acp.McpServer{Stdio: &acp.McpServerStdio{Name: "m", Command: bash, Args: []string{"-c", "read -r _"}}})
 	if err == nil || !strings.Contains(err.Error(), "keep track") {
 		t.Errorf("err %v", err)
+	}
+}
+
+// The SDK waits for a server that fails to start, before agenth stops its group.
+func TestMCPServerKeepsItsNumberFromTheStart(t *testing.T) {
+	cmd := exec.Command("bash", "-c", "exit 1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	held := &heldTransport{CommandTransport: mcp.CommandTransport{Command: cmd}}
+	conn, err := held.Connect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if cmd.ProcessState == nil || syscall.Kill(-cmd.Process.Pid, 0) != nil {
+		t.Errorf("waited for: %v, and the number is free", cmd.ProcessState)
+	}
+	held.end()
+	if syscall.Kill(-cmd.Process.Pid, 0) == nil {
+		t.Error("the number is still held after the end")
+	}
+
+	s, dir := session(t, LLM{})
+	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "sleep 60 >/dev/null 2>&1 & echo $! > pid; exit 1"}}
+	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Stdio: server}); err == nil {
+		t.Error("connected")
 	}
 	pid, err := os.ReadFile(filepath.Join(dir, "pid"))
 	for i := 0; alive(strings.TrimSpace(string(pid))) && i < 100; i++ {
@@ -413,21 +452,6 @@ while read -r _; do :; done`
 	if err != nil || alive(strings.TrimSpace(string(pid))) {
 		t.Errorf("the child of the server is alive, %v", err)
 	}
-}
-
-// onlyBash makes PATH a folder with only bash, so that a script can remove it.
-func onlyBash(t *testing.T) (bin string) {
-	t.Helper()
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("needs bash")
-	}
-	bin = t.TempDir()
-	if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin)
-	return bin
 }
 
 func alive(pid string) bool {
