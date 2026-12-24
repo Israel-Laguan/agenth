@@ -126,6 +126,8 @@ var lastPipe = regexp.MustCompile(`\|&?\s*(?:head|tail|tee|cat)\b[^|\\;\n]*[\s;]
 // showsOnly reports whether command ends in a pipe that would hide a failure
 // before it, and not in one within quotes. A quote that is open there but never
 // closed is only an apostrophe, in a comment or a here-document.
+// shortcut: this is no shell parser, so rare scripts are judged wrongly, such
+// as one with an escaped apostrophe in a $'string'; use one when that matters.
 func showsOnly(command string) bool {
 	at := lastPipe.FindStringIndex(command)
 	if at == nil {

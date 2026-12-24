@@ -81,7 +81,7 @@ type mcpServer struct {
 func (m *mcpServer) connect(ctx context.Context) error {
 	var transport mcp.Transport
 	stop := func() {}
-	hold := func() {} // once connected
+	hold := func() error { return nil } // once connected
 	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
 	switch {
@@ -100,15 +100,17 @@ func (m *mcpServer) connect(ctx context.Context) error {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			}
 		}
-		hold = func() {
+		hold = func() error {
 			// The SDK may wait for a server that ends by itself, which frees its number.
 			end := holdGroup(cmd.Process.Pid)
+			if end == nil {
+				return errors.New("agenth cannot start a process to keep track of it")
+			}
 			stop = func() {
 				kill()
-				if end != nil {
-					end()
-				}
+				end()
 			}
+			return nil
 		}
 		defer context.AfterFunc(ctx, kill)()
 		cmd.Dir = m.dir
@@ -133,11 +135,15 @@ func (m *mcpServer) connect(ctx context.Context) error {
 	if ctx.Err() == context.DeadlineExceeded {
 		err = fmt.Errorf("no answer after %s", mcpConnectTimeout)
 	}
+	if err == nil {
+		if err = hold(); err != nil {
+			defer func() { _ = conn.Close() }() // after stop, as it frees the number
+		}
+	}
 	if err != nil {
 		stop()
 		return fmt.Errorf("MCP server %q: %w %s", m.name, err, strings.TrimSpace(m.stderr.String()))
 	}
-	hold()
 	m.conn, m.stop = conn, stop
 	return nil
 }
