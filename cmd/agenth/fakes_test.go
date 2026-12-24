@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -103,6 +104,21 @@ type parent struct {
 	text       string
 	updates    []string // thoughts and tool states, in order
 	started    chan struct{}
+	prompted   chan struct{} // a prompt was sent
+}
+
+// promptWriter tells of each prompt once it is sent. agenth reads in order.
+type promptWriter struct {
+	io.Writer
+	sent chan struct{}
+}
+
+func (w promptWriter) Write(b []byte) (int, error) {
+	n, err := w.Writer.Write(b)
+	if bytes.Contains(b, []byte(`"method":"session/prompt"`)) {
+		w.sent <- struct{}{}
+	}
+	return n, err
 }
 
 func (p *parent) RequestPermission(_ context.Context, r acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
@@ -135,14 +151,15 @@ func (p *parent) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 }
 
 func startACP(t *testing.T, m *fakeModel, p *parent) (*acp.ClientSideConnection, func()) {
-	p.started = make(chan struct{}, 10)
+	p.started, p.prompted = make(chan struct{}, 10), make(chan struct{}, 10)
 	cmd := agenth(m)
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	conn := acp.NewClientSideConnection(p, in, out)
+	t.Cleanup(func() { _ = in.Close() }) // ends agenth also after a fatal error
+	conn := acp.NewClientSideConnection(p, promptWriter{in, p.prompted}, out)
 	return conn, func() {
 		_ = in.Close()
 		done := make(chan error, 1)

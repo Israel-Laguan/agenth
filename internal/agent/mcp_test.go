@@ -39,6 +39,7 @@ func TestMCPServerThatCannotBeHeldIsRefused(t *testing.T) {
 
 // The SDK waits for a server that fails to start, before agenth stops its group.
 func TestMCPServerKeepsItsNumberFromTheStart(t *testing.T) {
+	needsProc(t)
 	cmd := exec.Command("bash", "-c", "exit 1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	held := &heldTransport{CommandTransport: mcp.CommandTransport{Command: cmd}}
@@ -70,6 +71,7 @@ func TestMCPServerKeepsItsNumberFromTheStart(t *testing.T) {
 }
 
 func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
+	needsProc(t)
 	s, dir := session(t, LLM{})
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(500*time.Millisecond, cancel)

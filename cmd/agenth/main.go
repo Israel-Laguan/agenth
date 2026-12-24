@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -213,6 +214,16 @@ func describe(llm agent.LLM) string {
 	return fmt.Sprintf("%s, params %s", llm.Model, params)
 }
 
+// status writes one line. Text from a model, a server or an API cannot fake
+// another line or control the terminal.
 func status(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "agenth: "+format+"\n", args...)
+	var line strings.Builder
+	for _, r := range fmt.Sprintf(format, args...) {
+		if unicode.IsPrint(r) {
+			line.WriteRune(r)
+		} else {
+			line.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
+	}
+	fmt.Fprintf(os.Stderr, "agenth: %s\n", line.String())
 }

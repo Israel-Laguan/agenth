@@ -258,7 +258,7 @@ func retryAfter(h http.Header) time.Duration {
 // can hold account details. A body that is not JSON is shown as it is.
 func apiMessage(body []byte) string {
 	text := strings.TrimSpace(string(body))
-	if len(body) == 0 || json.Valid(body) {
+	if text == "" || json.Valid(body) {
 		text = cmp.Or(errorText(body), "the API gave no reason")
 	}
 	return strings.ToValidUTF8(text[:min(len(text), 500)], "")

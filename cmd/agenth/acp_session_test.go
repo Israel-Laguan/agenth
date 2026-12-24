@@ -198,12 +198,13 @@ func TestACPPromptsWaitTheirTurn(t *testing.T) {
 			results <- r.StopReason
 		}
 		go prompt()
+		<-p.prompted
 		<-p.started
 		go prompt()
+		<-p.prompted
 		want := acp.StopReasonEndTurn
 		if cancelled {
 			want = acp.StopReasonCancelled
-			time.Sleep(300 * time.Millisecond) // the second prompt has to be there
 			_ = conn.Cancel(ctx, acp.CancelNotification{SessionId: s.SessionId})
 		}
 		if a, b := <-results, <-results; a != want || b != want {

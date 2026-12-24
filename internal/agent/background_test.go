@@ -15,9 +15,7 @@ import (
 
 // A server lasts for the session, so that later commands can use it.
 func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
-	if _, err := os.Stat("/proc/self/stat"); err != nil {
-		t.Skip("needs /proc")
-	}
+	needsProc(t)
 	for _, command := range []string{"sleep 60 & echo $!", "sleep 60 >/dev/null 2>&1 & echo $!", "setsid sleep 60 & echo $!"} {
 		llm, _ := model(t, bashOf(command))
 		s, _ := session(t, llm)
@@ -47,6 +45,7 @@ func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
 // What a command left may end long before the session. Its group's number must
 // not go to another program by then, as the session kills that group.
 func TestEndedGroupKeepsItsNumber(t *testing.T) {
+	needsProc(t)
 	left := &groups{}
 	raw, _ := json.Marshal(map[string]string{"command": "sleep 0.1 >/dev/null 2>&1 & echo $$ $!"})
 	out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
@@ -72,6 +71,7 @@ func TestEndedGroupKeepsItsNumber(t *testing.T) {
 
 // Without a hold on its number, the group is killed while the number is still its own.
 func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
+	needsProc(t)
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("needs bash")
@@ -83,7 +83,7 @@ func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		left := &groups{}
-		raw, _ := json.Marshal(map[string]string{"command": "/bin/rm " + bin + "/bash; /bin/sleep 60" + quiet + " & echo $!"})
+		raw, _ := json.Marshal(map[string]string{"command": "/bin/rm '" + bin + "/bash'; /bin/sleep 60" + quiet + " & echo $!"})
 		out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
 		pid, _, _ := strings.Cut(out, "\n")
 		for i := 0; alive(pid) && i < 100; i++ {
@@ -92,6 +92,14 @@ func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
 		if err != nil || alive(pid) || len(left.kills) != 0 || !strings.Contains(out, "was stopped") {
 			t.Errorf("%q, %v, alive %v, %d kept", out, err, alive(pid), len(left.kills))
 		}
+	}
+}
+
+// needsProc skips a test that uses alive where that cannot work.
+func needsProc(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("needs /proc")
 	}
 }
 

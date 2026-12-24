@@ -172,6 +172,9 @@ func (m *mcpServer) call(ctx context.Context, tool string, args json.RawMessage)
 		}
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	select {
 	case <-m.ended:
 		if err := restart(); err != nil {

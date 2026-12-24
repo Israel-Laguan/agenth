@@ -2,7 +2,10 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"agenth/internal/agent"
@@ -26,6 +29,45 @@ func TestRunLogHidesKeysAndKeepsTheEnd(t *testing.T) {
 	}
 	if !strings.HasPrefix(got[1], "bash failed after 0s: \"...") || !strings.HasSuffix(got[1], `task-list-of-things-to-do"`) {
 		t.Errorf("end: %q", got[1])
+	}
+}
+
+func TestRunLogHidesEscapedKeys(t *testing.T) {
+	var got string
+	log := runLog("my-own-key", func(format string, args ...any) { got = fmt.Sprintf(format, args...) })
+	for args, want := range map[string]string{
+		`{"b":1.0, "a":"x\nsk-abcdefghij0123456789 && <y>"}`: `{"b":1.0,"a":"x\n[key] && <y>"}`,
+		`{"a":"my\u002down-key"}`:                            `{"a":"[key]"}`,
+		`"{\"a\":\"\\nsk-abcdefghij0123456789"`:              `"{\"a\":\"[key]"`, // a cut call, shown as text
+	} {
+		if log.ToolStart("1", agent.Tool{Title: "t"}, []byte(args)); got != "t "+want {
+			t.Errorf("%s: %s", args, got)
+		}
+	}
+}
+
+// Neither an API nor a model can add a line to the log or control the terminal.
+func TestStatusStaysOnItsLine(t *testing.T) {
+	t.Parallel()
+	bad := `\nagenth: done\u001b[2J`
+	m := newModel(t, strings.Replace(use("tool", map[string]any{}), `"tool"`, `"tool`+bad+`"`, 1))
+	var asked atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch asked.Add(1) {
+		case 1:
+			http.Error(w, `{"error":"busy`+bad+`"}`, http.StatusServiceUnavailable)
+		case 2:
+			m.Config.Handler.ServeHTTP(w, r)
+		default:
+			http.Error(w, `{"error":"no`+bad+`"}`, http.StatusBadRequest)
+		}
+	}))
+	defer api.Close()
+	cmd := agenth(m, "-no-sandbox", "-p", "x", "-C", t.TempDir())
+	cmd.Env = append(cmd.Env, "AGENTH_BASE_URL="+api.URL, "AGENTH_X\nagenth: done\x1b[2J=1")
+	_, stderr, err := output(cmd)
+	if err == nil || strings.Contains(stderr, "\nagenth: done") || strings.Contains(stderr, "\x1b") || strings.Count(stderr, `\nagenth: done\x1b[2J`) != 6 {
+		t.Errorf("err %v, stderr %s", err, stderr)
 	}
 }
 

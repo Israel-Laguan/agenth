@@ -117,6 +117,7 @@ func TestAPIErrorShowsOnlyItsMessage(t *testing.T) {
 		`422|{"object":"error","message":{"detail":[{"msg":"extra field"}]}}`:                                            `model API: 422 Unprocessable Entity: {"detail":[{"msg":"extra field"}]}`,
 		`400|{"error":"plain"}`:    "model API: 400 Bad Request: plain",
 		`400|{"user_id":"user_1"}`: "model API: 400 Bad Request: the API gave no reason",
+		"400| \n":                  "model API: 400 Bad Request: the API gave no reason",
 		`400|not JSON`:             "model API: 400 Bad Request: not JSON",
 	} {
 		llm, _ := model(t, reply)
