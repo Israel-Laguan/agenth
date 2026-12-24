@@ -38,6 +38,9 @@ func newSandbox(ctx context.Context, dir string, net bool) (*sandbox, error) {
 	defer cancel()
 	if out, err := b.command(ctx, "true").CombinedOutput(); err != nil {
 		_ = b.close()
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, errors.New("sandbox unavailable: bwrap not found; install the bubblewrap package, or use -no-sandbox to run without it")
+		}
 		reason := strings.TrimSpace(err.Error() + " " + string(out))
 		return nil, fmt.Errorf("sandbox unavailable: %s; use -no-sandbox to run without it", reason)
 	}

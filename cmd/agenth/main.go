@@ -12,9 +12,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -36,7 +38,8 @@ Options:
   -C dir        working directory for -p and -f (default ".")
   -mcp file     JSON file with "mcpServers" to connect
   -net          give sandboxed commands network access
-  -no-sandbox   run commands without the sandbox
+  -no-sandbox   run commands without the sandbox, with all your rights; bubblewrap
+                is then not needed
   -require-change
                 fail if no file in the working directory was changed
   -version      show the version
@@ -54,6 +57,7 @@ Environment:
 
 With -p and -f, commands run without asking, in a bubblewrap sandbox (Linux):
 they can only write to the working directory and a private /tmp, with no network.
+This needs the bubblewrap package (bwrap); without it agenth stops.
 Over ACP there is no sandbox, and the parent is asked first.
 `
 
@@ -100,6 +104,13 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("use -p or -f, not both")
 	case *net && *noSandbox:
 		return errors.New("-net is for the sandbox, so it cannot go with -no-sandbox")
+	}
+
+	for _, kv := range os.Environ() { // AGENTH_SESSION is there when another agenth runs this one
+		name, value, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "AGENTH_") && value != "" && name != "AGENTH_SESSION" && !slices.Contains(strings.Fields(usage), name) {
+			status("%s is not a variable agenth knows, so it is ignored (see agenth -h)", name)
+		}
 	}
 
 	var llm agent.LLM
@@ -182,11 +193,12 @@ func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt stri
 	}
 	defer func() { _ = s.Close() }()
 	status("working (model %s)", describe(llm))
-	reply, err := s.Run(ctx, prompt, agent.Observer{Retry: func(text string) { status("%s", text) }})
+	reply, err := s.Run(ctx, prompt, runLog(llm.APIKey, status))
 	if reply != "" {
 		fmt.Println(reply)
 	}
 	if err != nil {
+		status("failed (%d turns, %d tokens)", s.Turns, s.Tokens)
 		return err
 	}
 	status("done (%d turns, %d tokens)", s.Turns, s.Tokens)
@@ -202,6 +214,16 @@ func describe(llm agent.LLM) string {
 	return fmt.Sprintf("%s, params %s", llm.Model, params)
 }
 
+// status writes one line. Text from a model, a server or an API cannot fake
+// another line or control the terminal.
 func status(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "agenth: "+format+"\n", args...)
+	var line strings.Builder
+	for _, r := range fmt.Sprintf(format, args...) {
+		if unicode.IsPrint(r) {
+			line.WriteRune(r)
+		} else {
+			line.WriteString(strings.Trim(strconv.QuoteRune(r), "'"))
+		}
+	}
+	fmt.Fprintf(os.Stderr, "agenth: %s\n", line.String())
 }

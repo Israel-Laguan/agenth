@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -205,7 +206,7 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		}
 		wait = max(wait, retryDelay<<(tries[attempts]-1))
 		if l.retry != nil {
-			reason, _, _ := strings.Cut(err.Error(), ": {") // the body can hold account details
+			reason := err.Error()
 			l.retry(fmt.Sprintf("%s; trying again in %s", reason[:min(len(reason), 200)], wait.Round(time.Second)))
 		}
 		select {
@@ -253,6 +254,43 @@ func retryAfter(h http.Header) time.Duration {
 	return 0
 }
 
+// apiMessage is what an API's error says, without the rest of the body, which
+// can hold account details. A body that is not JSON is shown as it is.
+func apiMessage(body []byte) string {
+	text := strings.TrimSpace(string(body))
+	if text == "" || json.Valid(body) {
+		text = cmp.Or(errorText(body), "the API gave no reason")
+	}
+	return strings.ToValidUTF8(text[:min(len(text), 500)], "")
+}
+
+func errorText(body json.RawMessage) string {
+	var text string
+	if len(body) == 0 || json.Unmarshal(body, &text) == nil {
+		return text
+	}
+	var e struct {
+		Error, Message, Detail, Code json.RawMessage
+		Metadata                     struct{ Raw string } // OpenRouter's: what the provider said
+	}
+	_ = json.Unmarshal(body, &e) // a field of another shape stays empty
+	if text = errorText(e.Error); text != "" {
+		return text
+	}
+	for _, field := range []json.RawMessage{e.Message, e.Detail} {
+		if text == "" && json.Unmarshal(field, &text) != nil {
+			text = string(field) // such as Mistral's list of refused fields
+		}
+	}
+	if e.Metadata.Raw != "" {
+		text += ": " + apiMessage([]byte(e.Metadata.Raw))
+	}
+	if _, err := strconv.Atoi(string(e.Code)); err == nil && text != "" {
+		text = string(e.Code) + ": " + text
+	}
+	return text
+}
+
 // post sends one request. After a failure, attempts is how many tries in all
 // that kind of failure is worth, and wait is how long the API asked us to wait.
 func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts int, wait time.Duration, err error) {
@@ -274,7 +312,7 @@ func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts in
 	if err != nil {
 		return out, llmAttempts, 0, err
 	}
-	start := bytes.TrimSpace(data[:min(len(data), 500)])
+	reason := apiMessage(data)
 	if resp.StatusCode != http.StatusOK {
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
@@ -282,29 +320,24 @@ func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts in
 		case resp.StatusCode >= 500, resp.StatusCode == http.StatusRequestTimeout:
 			attempts = llmAttempts
 		}
-		err := fmt.Errorf("model API: %s: %s", resp.Status, start)
+		err := fmt.Errorf("model API: %s: %s", resp.Status, strings.TrimPrefix(reason, strconv.Itoa(resp.StatusCode)+": "))
 		if resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusBadRequest && tooLong.Match(data) {
 			err = fmt.Errorf("%w: %w", errTooLong, err)
 		}
 		return out, attempts, retryAfter(resp.Header), err
 	}
 	if !json.Valid(data) { // such as a proxy's error page, or nothing
-		return out, llmAttempts, 0, fmt.Errorf("model API: the response is not JSON: %q", start)
+		return out, llmAttempts, 0, fmt.Errorf("model API: the response is not JSON: %q", reason)
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return out, 0, 0, fmt.Errorf("model API: decode response: %w", err)
 	}
 	if len(out.Choices) == 0 {
-		return out, llmAttempts, 0, fmt.Errorf("model API: response has no choices: %s", start)
+		return out, llmAttempts, 0, fmt.Errorf("model API: response has no choices: %s", reason)
 	}
 	c := out.Choices[0]
-	hasError := len(c.Error) > 0 && string(c.Error) != "null"
-	if c.FinishReason == "error" || hasError {
-		reason := "the API gave no reason"
-		if hasError {
-			reason = string(c.Error[:min(len(c.Error), 500)])
-		}
-		return out, llmAttempts, 0, fmt.Errorf("model API: the reply broke off with an error: %s", reason)
+	if c.FinishReason == "error" || len(c.Error) > 0 && string(c.Error) != "null" {
+		return out, llmAttempts, 0, fmt.Errorf("model API: the reply broke off with an error: %s", apiMessage(c.Error))
 	}
 	return out, 0, 0, nil
 }

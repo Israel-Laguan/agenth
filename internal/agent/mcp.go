@@ -21,11 +21,7 @@ import (
 
 const mcpConnectTimeout = 30 * time.Second
 
-// Changed in tests.
-var (
-	mcpCallTimeout  = 5 * time.Minute
-	mcpCloseTimeout = 10 * time.Second // for HTTP; the SDK has its own limit for stdio
-)
+var mcpCallTimeout = 5 * time.Minute // changed in tests
 
 // LoadMCPConfig reads the usual {"mcpServers": {"name": {...}}} JSON file.
 func LoadMCPConfig(path string) ([]acp.McpServer, error) {
@@ -74,7 +70,8 @@ type mcpServer struct {
 	dir, mark string
 	name      string
 	conn      *mcp.ClientSession
-	stop      func() // ends the server and what it started
+	ended     chan struct{} // closed once conn has ended
+	stop      func()        // ends the server and what it started
 	stderr    tailBuffer
 }
 
@@ -117,7 +114,9 @@ func (m *mcpServer) connect(ctx context.Context) error {
 	}
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: Version}, nil)
-	conn, err := client.Connect(ctx, transport, nil)
+	// From 2026-07-28 on, the SDK asks something first that some servers do not
+	// know and never answer.
+	conn, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 	if ctx.Err() == context.DeadlineExceeded {
 		err = fmt.Errorf("no answer after %s", mcpConnectTimeout)
 	}
@@ -125,7 +124,12 @@ func (m *mcpServer) connect(ctx context.Context) error {
 		stop()
 		return fmt.Errorf("MCP server %q: %w %s", m.name, err, strings.TrimSpace(m.stderr.String()))
 	}
-	m.conn, m.stop = conn, stop
+	ended := make(chan struct{})
+	go func() {
+		_ = conn.Wait()
+		close(ended)
+	}()
+	m.conn, m.stop, m.ended = conn, stop, ended
 	return nil
 }
 
@@ -158,19 +162,32 @@ func (m *mcpServer) close() error {
 	return m.conn.Close()
 }
 
-// call restarts a server that has ended, but only repeats a call that never
-// reached it, as another may have done its work already.
+// call restarts a server that has ended, but never repeats a call, as the
+// server may have done its work already.
 func (m *mcpServer) call(ctx context.Context, tool string, args json.RawMessage) (string, error) {
-	out, err := callMCP(ctx, m.conn, tool, args)
-	if ctx.Err() == nil && (errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing)) {
+	restart := func() error {
 		_ = m.close()
 		if err := m.connect(ctx); err != nil {
-			return "", fmt.Errorf("it ended, and starting it again failed: %w", err)
+			return fmt.Errorf("it ended, and starting it again failed: %w", err)
 		}
-		if errors.Is(err, mcp.ErrSessionMissing) { // it can also end a call the server had begun
-			return "", fmt.Errorf("%w. The connection is open again, but this call was not repeated, as it may have done its work", err)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case <-m.ended:
+		if err := restart(); err != nil {
+			return "", err
 		}
-		out, err = callMCP(ctx, m.conn, tool, args)
+	default:
+	}
+	out, err := callMCP(ctx, m.conn, tool, args)
+	if ctx.Err() == nil && (errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing)) {
+		if err := restart(); err != nil {
+			return "", err
+		}
+		err = fmt.Errorf("%w. The connection is open again, but this call was not repeated, as it may have done its work", err)
 	}
 	if log := strings.TrimSpace(m.stderr.String()); log != "" && errors.Is(err, errNoResult) {
 		err = fmt.Errorf("%w; its last messages: %s", err, log[max(0, len(log)-500):])
@@ -252,13 +269,7 @@ func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args jso
 type headerTransport []acp.HttpHeader
 
 func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
-	if req.Method == http.MethodDelete { // ends the session, and the SDK would wait forever
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, mcpCloseTimeout)
-		defer cancel() // nothing reads the answer
-	}
-	req = req.Clone(ctx)
+	req = req.Clone(req.Context())
 	for _, kv := range h {
 		req.Header.Set(kv.Name, kv.Value)
 	}

@@ -109,3 +109,24 @@ func TestMCPCallTimesOut(t *testing.T) {
 		t.Errorf("err %v", err)
 	}
 }
+
+func TestAPIErrorShowsOnlyItsMessage(t *testing.T) {
+	for reply, want := range map[string]string{
+		`400|{"error":{"code":400,"message":"bad field"},"user_id":"user_1"}`:                                            "model API: 400 Bad Request: bad field",
+		`400|{"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"{\"message\":\"no tools\"}"}}}`: "model API: 400 Bad Request: Provider returned error: no tools",
+		`422|{"object":"error","message":{"detail":[{"msg":"extra field"}]}}`:                                            `model API: 422 Unprocessable Entity: {"detail":[{"msg":"extra field"}]}`,
+		`400|{"error":"plain"}`:    "model API: 400 Bad Request: plain",
+		`400|{"user_id":"user_1"}`: "model API: 400 Bad Request: the API gave no reason",
+		"400| \n":                  "model API: 400 Bad Request: the API gave no reason",
+		`400|not JSON`:             "model API: 400 Bad Request: not JSON",
+	} {
+		llm, _ := model(t, reply)
+		if _, err := llm.complete(context.Background(), nil, nil); err == nil || err.Error() != want {
+			t.Errorf("%s: %v, want %s", reply, err, want)
+		}
+	}
+	// In a reply with status 200, only the code says that it is a rate limit.
+	if got := apiMessage([]byte(`{"error":{"code":429,"message":"slow down"},"user_id":"user_1"}`)); got != "429: slow down" {
+		t.Error(got)
+	}
+}

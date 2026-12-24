@@ -40,8 +40,24 @@ sha256sum -c --ignore-missing checksums.txt &&
 ```
 
 Or build it from a clone with `go install ./cmd/agenth`. `agenth -version` shows
-which one you have. On its own it also needs `bash` and, on Linux,
-[bubblewrap](https://github.com/containers/bubblewrap).
+which one you have.
+
+agenth also needs `bash`, and one package that does not come with it:
+**[bubblewrap](https://github.com/containers/bubblewrap)** (`bwrap`), the sandbox for
+commands with `-p` and `-f`. Without it these stop with an error. Install it with your
+package manager, for example:
+
+```sh
+sudo apt install bubblewrap   # Debian, Ubuntu; elsewhere: dnf install, pacman -S
+```
+
+Use 0.12.0 or later, or your distribution's security update: older versions have
+[CVE-2026-87766](https://github.com/containers/bubblewrap/security/advisories/GHSA-pxhw-h44j-8pfx).
+agenth does not check the version.
+
+You do not need bubblewrap over ACP, as under agentd, or with `-no-sandbox`. That
+flag gives commands your user's full rights, so use it only where something else
+isolates them, such as a container. See [Safety](#safety).
 
 It runs on Linux. It also compiles for macOS, but is not tested there.
 
@@ -59,6 +75,10 @@ agenth                                  # no task: serve ACP on stdin/stdout
 
 The result goes to stdout. Status and errors go to stderr, and a failure exits
 with code 1. `agenth -h` lists the options.
+
+stderr also gets a log of the run: the time and tokens of each model call, and each tool
+call with the end of its result. Your API key and keys in well-known formats are hidden,
+but other secrets a command prints are not, so take care where you store the log.
 
 ### Profiles
 
@@ -184,7 +204,7 @@ projects share these routes. The other fields are in agentd's
 Two things to know about agentd today:
 
 - It refuses the tools of every MCP server but its own, so `-mcp` in `args` does not help.
-- Without the fix for A1 in the [findings](backlog/stress-test-findings.md#under-agentd), it accepts
+- Without [this fix](https://github.com/Israel-Laguan/agentd/pull/210) of 2026-12-24, it accepts
   every task the model reports as `completed`, also if agenth says at the end that the last
   command failed or that it stopped the run. With it, such a task goes to a person.
 
@@ -198,7 +218,7 @@ Two things to know about agentd today:
 - **ACP:** the parent sends prompts, gets the text, thinking and tool calls as
   updates, and can cancel. A prompt sent while another runs waits for it. The parent is
   asked before every tool except `read_file`. Each prompt reports its token
-  usage, if the model API does.
+  usage, if the model API does. If it fails, the usage is in the error's `data.usage`.
 - **Limits:** a run stops after 100 turns, when the same calls give the same
   results 3 times in a row, when it keeps going back to earlier calls that give the
   same results, or when every tool call fails for 10 turns in a row. For the last two
@@ -206,8 +226,8 @@ Two things to know about agentd today:
   repeat, and neither is a command with `sleep`, so work and waiting go on.
   An MCP call may take 5 minutes.
 - **MCP failures:** a server that does not start ends the session, so that a task never
-  runs without its tools. One that ends later is started again at the next call. The
-  call it ended in is not repeated, as it may have done its work.
+  runs without its tools. One that ends later is started again. The call it ended in
+  is not repeated, as it may have done its work.
 - **Token budget:** `run_tokens` in the profile, or `AGENTH_RUN_TOKENS`, stops a run
   before the next request once it has used that many tokens, input included. There
   is no limit by default, and no effect if the API reports no usage.

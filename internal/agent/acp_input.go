@@ -90,6 +90,7 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 	if json.Unmarshal(line, &msg) == nil && msg.Method == cancelRequest {
 		if r, ok := a.requests.Load(requestName(msg.Params["requestId"])); ok && msg.ID == nil {
 			r.(request).cancel()
+			return nil // the SDK would answer with an error if the prompt has not started
 		}
 		return line // the SDK cancels other requests
 	}
