@@ -22,11 +22,11 @@ type raw struct {
 	replies *bufio.Scanner
 }
 
-// answer returns the next message that is not a notification.
+// answer returns the next message that is not a notification, so it has an id.
 func (r raw) answer(t *testing.T) string {
 	t.Helper()
 	for r.replies.Scan() {
-		if line := r.replies.Text(); !strings.Contains(line, `"method":"session/update"`) {
+		if line := r.replies.Text(); strings.Contains(line, `"id":`) && !strings.Contains(line, `"method":"session/update"`) {
 			return line
 		}
 	}
@@ -69,6 +69,8 @@ func TestACPBadInput(t *testing.T) {
 		{`{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"x":"` + long + `"}}`, `"id":7`},
 		{`{"jsonrpc":"2.0","id":8,"method":"session/prompt","params":{"sessionId":"none","prompt":[{"type":"text","text":"x"}]}}`, `unknown session`},
 		{"", ""},
+		// Short enough, but not once U+2028 is escaped.
+		{`{"jsonrpc":"2.0","id":10,"method":"session/prompt","params":{"sessionId":"` + session + `","_meta":{"x":"` + strings.Repeat("\u2028", 2<<20) + `"},"prompt":[{"type":"text","text":"x"}]}}`, `"id":10,`},
 		// Just short enough, and still so with what agenth adds.
 		{`{"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"` + session + `","_meta":null,"prompt":[{"type":"text","text":"` + long[:10<<20-2000] + `"}]}}`, `"stopReason":"end_turn"`},
 	} {
@@ -112,6 +114,22 @@ func TestACPCancelRightBehindItsPrompt(t *testing.T) {
 			if want := []string{"end_turn", "cancelled"}[got.ID%2]; got.Result.StopReason != want {
 				t.Fatalf("round %d: prompt %d ended with %q, want %q", i, got.ID, got.Result.StopReason, want)
 			}
+		}
+	}
+}
+
+// A parent can also cancel a prompt by its request's id. The next one runs.
+func TestACPCancelByRequest(t *testing.T) {
+	t.Parallel()
+	r, session := startRaw(t, newModel(t, use("bash", map[string]any{"command": "true"}), say("next")), t.TempDir())
+	prompt := `{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{"sessionId":"` + session + `","prompt":[{"type":"text","text":"x"}]}}` + "\n"
+	_, _ = fmt.Fprintf(r, prompt, 1)
+	_ = r.answer(t) // it asks to run the command
+	_, _ = fmt.Fprintf(r, prompt, 2)
+	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":1}}`+"\n")
+	for _, want := range []string{`"id":1,"result":{"stopReason":"cancelled"`, `"id":2,"result":{"stopReason":"end_turn"`} {
+		if got := r.answer(t); !strings.Contains(got, want) {
+			t.Errorf("got %s, want %s", got, want)
 		}
 	}
 }

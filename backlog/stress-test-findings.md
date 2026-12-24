@@ -380,7 +380,7 @@ there (A3). Going on without the server would be hidden by A1. An `optional` mar
 
 ### Issue 1 again
 
-**Closed.** Without Flint, no run went on after its answer.
+**Closed.** Without Flint, no run wandered on after its answer. Codestral once repeated a useless edit, and was stopped.
 
 | Model | Ended by itself | Cut off | Runs on after the answer |
 | --- | --- | --- | --- |

@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // model answers with one body after another, then says "done".
@@ -169,6 +172,16 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	}
 }
 
+func TestBudgetStopsRetries(t *testing.T) {
+	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":100}}`
+	llm, got := model(t, failed, failed, failed)
+	llm.RunTokens = 150
+	s, _ := session(t, llm)
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 2 || s.Tokens != 200 {
+		t.Errorf("err %v after %d requests and %d tokens", err, len(*got), s.Tokens)
+	}
+}
+
 // Runs that repeat calls but still get somewhere.
 func TestWorkIsNotTakenForRepeats(t *testing.T) {
 	edits := []string{bashOf("seq 9 > f")}
@@ -183,8 +196,13 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 	for range 12 {
 		polls = append(polls, bashOf("sleep 0.01; echo not yet"), bashOf("sleep 0.01; echo not yet"), bashOf("echo no log"))
 	}
+	timed := []string{bashOf("for i in {1..14}; do echo ok > ${i}ms.txt; done")}
+	for i := range 14 {
+		timed = append(timed, callOf("read_file", map[string]string{"path": fmt.Sprintf("%dms.txt", i+1)}))
+	}
 	for name, calls := range map[string][]string{
-		"edits by command": edits, "files read again": reads, "waiting": polls,
+		"files named like a time": timed,
+		"edits by command":        edits, "files read again": reads, "waiting": polls,
 		"waiting with one call": slices.Repeat(polls[:1], 6),
 		"waiting for a file":    append(slices.Repeat([]string{bashOf("sleep 0.01; cat result")}, 4), bashOf("true")),
 	} {
@@ -345,6 +363,8 @@ func TestPipesDoNotHideFailures(t *testing.T) {
 		"(echo a; exit 3) 2>&1 |& cat":       true,
 		"set -eu; true && false | tee out":   true,
 		"echo x | tail nope":                 true,
+		"! true | tail":                      true,
+		"! false | tail":                     true,  // "!" turns the status of tail
 		"yes | head -1":                      false, // stopped by head
 		"true | tail":                        false,
 		"false | tail; echo ok":              false,
@@ -390,6 +410,39 @@ done`
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 	if string(starts) != "start\nstart\n" || string(calls) != "call\n" {
 		t.Errorf("started %q, deadly calls %q", starts, calls)
+	}
+}
+
+// An HTTP server that has lost the session may have begun the call.
+func TestCallIsNotRepeatedAfterALostSession(t *testing.T) {
+	calls := 0
+	server := mcp.NewServer(&mcp.Implementation{Name: "m", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "t"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hi"}}}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"tools/call"`) {
+			if calls++; calls == 1 {
+				http.Error(w, "session not found", http.StatusNotFound)
+				return
+			}
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(web.Close) // after the session's own cleanup, as it waits for open streams
+	s, dir := session(t, LLM{})
+	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: &acp.McpServerHttpInline{Name: "m", Url: web.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	run := s.tools[len(s.tools)-1].Run
+	if out, err := run(context.Background(), json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), "not repeated") || calls != 1 {
+		t.Errorf("lost session: %q, %v, %d calls", out, err, calls)
+	}
+	if out, err := run(context.Background(), json.RawMessage(`{}`)); err != nil || out != "hi\n" || calls != 2 {
+		t.Errorf("after it: %q, %v, %d calls", out, err, calls)
 	}
 }
 

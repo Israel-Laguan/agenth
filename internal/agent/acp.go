@@ -55,6 +55,8 @@ type acpAgent struct {
 	mu       sync.Mutex
 	sessions map[acp.SessionId]*acpSession
 	starting sync.WaitGroup // sessions not in the map yet
+
+	requests sync.Map // request by JSON-RPC id
 }
 
 type acpSession struct {
@@ -133,6 +135,13 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 	if err != nil {
 		return acp.PromptResponse{}, err
 	}
+	id, _ := p.Meta[requestKey].(string)
+	req := request{s.ctx, func() {}}
+	if r, ok := a.requests.Load(id); ok {
+		req = r.(request)
+		defer a.requests.Delete(id)
+	}
+	defer req.cancel()
 	prompt, err := promptText(p.Prompt)
 	if err != nil {
 		return acp.PromptResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
@@ -147,6 +156,9 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 	}
 	s.mu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(req.ctx, cancel)()
 	s.running.Lock()
 	defer s.running.Unlock()
 	if ctx.Err() != nil { // cancelled while it waited

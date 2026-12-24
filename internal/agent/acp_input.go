@@ -3,17 +3,34 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 
 	acp "github.com/coder/acp-go-sdk"
 )
 
-// maxLine leaves room for what queue adds: the SDK ends the connection at 10 MB.
-const maxLine = 10<<20 - 1024
+// The SDK ends the connection at sdkLine bytes. maxLine leaves room for what accept adds.
+const (
+	sdkLine = 10 << 20
+	maxLine = sdkLine - 1024
+)
+
+const tooLongLine = "the message is longer than 10 MB"
 
 // cancelsKey tells Prompt how many cancels came before its prompt.
 const cancelsKey = "agenth/cancels"
+
+// requestKey tells Prompt its request's id, by which the parent can cancel it.
+const requestKey = "agenth/request"
+
+const cancelRequest = "$/cancel_request"
+
+// request is a prompt that has not ended. ctx ends when the parent cancels it by its id.
+type request struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
 
 // readInput hands the parent's messages to the SDK, and deals with those it gets
 // wrong: long lines, bad JSON, and a cancel that overtakes its prompt.
@@ -24,7 +41,7 @@ func (a *acpAgent) readInput(in io.Reader, sdk *io.PipeWriter, out io.Writer) {
 		line, long, err := readLine(r)
 		switch {
 		case long:
-			refuse(out, line, -32600, "the message is longer than 10 MB")
+			refuse(out, line, -32600, tooLongLine)
 		case len(bytes.TrimSpace(line)) > 0:
 			if line = a.accept(line, out); line != nil {
 				if _, err := sdk.Write(append(bytes.TrimSpace(line), '\n')); err != nil {
@@ -68,6 +85,12 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 		refuse(out, nil, -32600, "the message is not a JSON object")
 		return nil
 	}
+	if json.Unmarshal(line, &msg) == nil && msg.Method == cancelRequest {
+		if r, ok := a.requests.Load(string(msg.Params["requestId"])); ok {
+			r.(request).cancel()
+		}
+		return line // the SDK cancels other requests
+	}
 	if json.Unmarshal(line, &msg) != nil || msg.Method != acp.AgentMethodSessionPrompt && msg.Method != acp.AgentMethodSessionCancel {
 		return line
 	}
@@ -90,6 +113,7 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 		meta = map[string]any{}
 	}
 	meta[cancelsKey] = s.cancels
+	meta[requestKey] = string(msg.ID)
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return line
@@ -101,6 +125,12 @@ func (a *acpAgent) accept(line []byte, out io.Writer) []byte {
 	if enc.Encode(msg) != nil {
 		return line
 	}
+	if changed.Len() >= sdkLine { // encoding makes some characters longer
+		refuse(out, line, -32600, tooLongLine)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	a.requests.Store(string(msg.ID), request{ctx, cancel})
 	return changed.Bytes()
 }
 

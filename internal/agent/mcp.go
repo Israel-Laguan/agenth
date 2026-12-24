@@ -140,6 +140,9 @@ func (m *mcpServer) call(ctx context.Context, tool string, args json.RawMessage)
 		if err := m.connect(ctx); err != nil {
 			return "", fmt.Errorf("it ended, and starting it again failed: %w", err)
 		}
+		if errors.Is(err, mcp.ErrSessionMissing) { // it can also end a call the server had begun
+			return "", fmt.Errorf("%w. The connection is open again, but this call was not repeated, as it may have done its work", err)
+		}
 		out, err = callMCP(ctx, m.conn, tool, args)
 	}
 	if log := strings.TrimSpace(m.stderr.String()); log != "" && errors.Is(err, errNoResult) {

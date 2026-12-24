@@ -112,9 +112,9 @@ const stillRuns = "\n[something this command started may still be running; it is
 var showsOnly = regexp.MustCompile(`\|&?\s*(head|tail|tee|cat)\b[^|\\]*$`)
 
 // firstFailure ends a script like its last pipe's first failed part. 141 is
-// how a program ends when head has read enough.
+// how a program ends when head has read enough. $? is there for a pipe after "!".
 const firstFailure = `
-for s in "${PIPESTATUS[@]}"; do [ $s = 0 ] || [ $s = 141 ] || exit $s; done`
+for s in "${PIPESTATUS[@]}" $?; do [ $s = 0 ] || [ $s = 141 ] || exit $s; done`
 
 func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw json.RawMessage) (string, error) {
 	var args struct {

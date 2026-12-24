@@ -200,6 +200,9 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		failed.PromptTokens += out.Usage.PromptTokens
 		failed.CompletionTokens += out.Usage.CompletionTokens
 		failed.TotalTokens += out.Usage.TotalTokens
+		if l.RunTokens > 0 && failed.TotalTokens >= l.RunTokens {
+			return completion{failed: failed}, ErrRunTokens
+		}
 		wait = max(wait, retryDelay<<(tries[attempts]-1))
 		if l.retry != nil {
 			reason, _, _ := strings.Cut(err.Error(), ": {") // the body can hold account details

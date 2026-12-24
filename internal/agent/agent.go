@@ -255,10 +255,11 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if s.shrink(s.llm.ContextTokens * bytesPerToken) {
 			clear(seen) // the model may need the removed results again
 		}
-		out, err := s.complete(ctx, obs)
+		used := s.Tokens - startTokens
+		out, err := s.complete(ctx, obs, used)
 		for errors.Is(err, errTooLong) && s.shrink(s.size()/2) {
 			clear(seen)
-			out, err = s.complete(ctx, obs)
+			out, err = s.complete(ctx, obs, used)
 		}
 		if err != nil {
 			return "", err
@@ -331,7 +332,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		s.messages = append(s.messages, reply)
 		// Every call gets a result, even after a cancel: the API rejects a
 		// history with unanswered calls, and the session may go on.
-		var turn strings.Builder
+		var turn, untimed strings.Builder // untimed, two runs of the same tests look the same
 		allFailed, waiting := true, false
 		cut := s.llm.cut(out)
 		for i, call := range reply.ToolCalls {
@@ -343,6 +344,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			}
 			s.messages = append(s.messages, message{Role: "tool", ToolCallID: call.ID, Content: &result})
 			fmt.Fprintf(&turn, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
+			fmt.Fprintf(&untimed, "%q %q %q\n", call.Function.Name, call.Function.Arguments, duration.ReplaceAllString(result, ""))
 		}
 		if turn.String() != last {
 			last, same = turn.String(), 1
@@ -353,7 +355,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		}
 		if !allFailed {
 			failures = 0
-			key := duration.ReplaceAllString(last, "")
+			key := untimed.String()
 			if seen[key] && !waiting {
 				before := files
 				if files = fingerprint(s.root); before != "" && files != before {
@@ -414,8 +416,12 @@ func fingerprint(root *os.Root) string {
 }
 
 // complete asks the model once, and counts the tokens of failed tries too.
-func (s *Session) complete(ctx context.Context, obs Observer) (completion, error) {
+// used is what the run has used before.
+func (s *Session) complete(ctx context.Context, obs Observer, used int) (completion, error) {
 	llm := s.llm
+	if llm.RunTokens > 0 {
+		llm.RunTokens = max(llm.RunTokens-used, 1) // 0 would be no limit
+	}
 	llm.retry = obs.Retry
 	out, err := llm.complete(ctx, s.messages, s.tools)
 	for _, u := range []usage{out.failed, out.Usage} {
