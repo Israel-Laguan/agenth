@@ -35,6 +35,9 @@ func (s *Set) Fingerprint() string {
 			}
 			return nil
 		}
+		if d.Name() == ".git" { // a file, in a linked worktree
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return nil
@@ -47,7 +50,7 @@ func (s *Set) Fingerprint() string {
 				now.sum = ""
 				now.changes++
 			case old.ctime != now.ctime && info.Mode().IsRegular():
-				if now.sum = contentSum(s.root, path); now.sum != old.sum {
+				if now.sum = contentSum(s.root, path); now.sum == "" || now.sum != old.sum {
 					now.changes++
 				}
 			}
@@ -60,15 +63,16 @@ func (s *Set) Fingerprint() string {
 	return string(h.Sum(nil))
 }
 
+// contentSum returns "" for a file it cannot read.
 func contentSum(root *os.Root, path string) string {
 	f, _, err := openRegular(root, path, os.O_RDONLY)
 	if err != nil {
-		return "unreadable"
+		return ""
 	}
 	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "unreadable"
+		return ""
 	}
 	return string(h.Sum(nil))
 }

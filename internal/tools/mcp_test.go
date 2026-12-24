@@ -124,10 +124,11 @@ func newSet(t *testing.T) (*Set, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = root.Close() })
 	s, err := New(context.Background(), root, dir, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close(); _ = root.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s, dir
 }

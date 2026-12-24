@@ -34,6 +34,11 @@ func TestFingerprint(t *testing.T) {
 		{"chmod 644 f", false},
 		{"chmod 600 f", true},
 		{"rm g", true},
+		{"mkdir sub; echo x > sub/.git", false}, // as in a linked worktree
+		{"chmod 0 f", true},
+		{"chmod 600 f; touch -r f ref; echo 4 > f; touch -r ref f; rm ref; chmod 0 f", true}, // cannot be read
+		{"chmod 600 f; touch -r f ref; echo 5 > f; touch -r ref f; rm ref; chmod 0 f", true},
+		{"chmod 600 f", true},
 		{"true", false},
 	} {
 		run(c.command)

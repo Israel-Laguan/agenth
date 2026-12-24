@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -111,8 +112,15 @@ func TestStartupErrors(t *testing.T) {
 			t.Errorf("%v: stdout %q, stderr %q, err %v; want %q", args, stdout, stderr, err, want)
 		}
 	}
-	if stdout, _, err := output(agenth(m, "-h")); err != nil || !strings.HasPrefix(stdout, "agenth - ") || !strings.HasSuffix(stdout, "the parent is asked first.\n") {
+	stdout, _, err := output(agenth(m, "-h"))
+	if err != nil || !strings.HasPrefix(stdout, "agenth - ") || !strings.HasSuffix(stdout, "the parent is asked first.\n") {
 		t.Errorf("-h printed %q, err %v", stdout, err)
+	}
+	for _, name := range strings.Fields(`-p -f -profile -model -C -mcp -net -no-sandbox -require-change -version -h
+		AGENTH_MODEL AGENTH_API_KEY AGENTH_BASE_URL AGENTH_CONTEXT_TOKENS AGENTH_RUN_TOKENS AGENTH_PASS_ENV`) {
+		if !slices.Contains(strings.Fields(stdout), name) {
+			t.Errorf("-h does not explain %s", name)
+		}
 	}
 	if stdout, _, err := output(agenth(m, "-version")); err != nil || stdout != "agenth dev\n" {
 		t.Errorf("-version printed %q, err %v", stdout, err)
