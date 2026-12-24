@@ -1,4 +1,4 @@
-package agent
+package main
 
 import (
 	"os"
@@ -17,7 +17,7 @@ func TestModelCanDropTheRunBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	for model, want := range map[string]int{"": 1000, "free": 0, "same": 1000, "less": 5} {
-		if llm, _, err := LoadProfile("p", model); err != nil || llm.RunTokens != want {
+		if llm, _, err := loadProfile("p", model); err != nil || llm.RunTokens != want {
 			t.Errorf("%q: %d, %v; want %d", model, llm.RunTokens, err, want)
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +83,25 @@ func TestACPBadInput(t *testing.T) {
 			t.Errorf("sent %.60s: got %.300s", c.send, got)
 		}
 	}
+}
+
+// A parent may close the input right behind its last request.
+func TestACPAnswersBeforeItEnds(t *testing.T) {
+	t.Parallel()
+	m := newModel(t)
+	var tries sync.WaitGroup
+	for range 20 {
+		tries.Go(func() {
+			cmd := agenth(m)
+			cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}` + "\n" +
+				`{"jsonrpc":"2.0","id":2,"method":"session/close","params":{"sessionId":"none"}}` + "\n")
+			stdout, stderr, err := output(cmd)
+			if err != nil || !strings.Contains(stdout, `"protocolVersion":1`) || !strings.Contains(stdout, "unknown session") {
+				t.Errorf("stdout %q, stderr %q, err %v", stdout, stderr, err)
+			}
+		})
+	}
+	tries.Wait()
 }
 
 // Without a pause, the SDK alone cancels a prompt that waits for another, and

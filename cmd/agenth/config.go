@@ -1,4 +1,4 @@
-package agent
+package main
 
 import (
 	"bytes"
@@ -11,11 +11,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/Israel-Laguan/agenth/internal/llm"
 )
 
+// What a profile or the environment leaves out.
 const (
-	DefaultBaseURL       = "https://api.openai.com/v1"
-	DefaultContextTokens = 100_000
+	defaultBaseURL       = "https://api.openai.com/v1"
+	defaultContextTokens = 100_000
 )
 
 // configPath is where the profiles are. The file may hold API keys.
@@ -50,17 +53,17 @@ func (s settings) check() error {
 	return nil
 }
 
-// LoadProfile reads one model setup from ~/.agenth/config.json. model, if set,
+// loadProfile reads one model setup from ~/.agenth/config.json. model, if set,
 // replaces the profile's own: a name under its "models", or any the API knows.
 // The note, if any, is for the user.
-func LoadProfile(name, model string) (llm LLM, note string, err error) {
+func loadProfile(name, model string) (client llm.Client, note string, err error) {
 	path, err := configPath()
 	if err != nil {
-		return LLM{}, "", err
+		return llm.Client{}, "", err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return LLM{}, "", err
+		return llm.Client{}, "", err
 	}
 	var cfg struct {
 		Profiles map[string]struct {
@@ -73,21 +76,21 @@ func LoadProfile(name, model string) (llm LLM, note string, err error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields() // a misspelled base_url would send the key to the default API
 	if err := dec.Decode(&cfg); err != nil {
-		return LLM{}, "", fmt.Errorf("%s: %w", path, err)
+		return llm.Client{}, "", fmt.Errorf("%s: %w", path, err)
 	}
 	p, ok := cfg.Profiles[name]
 	if !ok {
-		return LLM{}, "", fmt.Errorf("%s has no profile %q, only: %s", path, name, strings.Join(slices.Sorted(maps.Keys(cfg.Profiles)), ", "))
+		return llm.Client{}, "", fmt.Errorf("%s has no profile %q, only: %s", path, name, strings.Join(slices.Sorted(maps.Keys(cfg.Profiles)), ", "))
 	}
 	if p.APIKey != "" && p.BaseURL == "" {
-		return LLM{}, "", fmt.Errorf("%s: profile %q has an api_key but no base_url to send it to", path, name)
+		return llm.Client{}, "", fmt.Errorf("%s: profile %q has an api_key but no base_url to send it to", path, name)
 	}
 	if err := p.check(); err != nil {
-		return LLM{}, "", fmt.Errorf("%s: profile %q: %w", path, name, err)
+		return llm.Client{}, "", fmt.Errorf("%s: profile %q: %w", path, name, err)
 	}
 	for key, m := range p.Models {
 		if err := m.check(); err != nil {
-			return LLM{}, "", fmt.Errorf("%s: profile %q: model %q: %w", path, name, key, err)
+			return llm.Client{}, "", fmt.Errorf("%s: profile %q: model %q: %w", path, name, key, err)
 		}
 	}
 	use := p.settings
@@ -104,9 +107,9 @@ func LoadProfile(name, model string) (llm LLM, note string, err error) {
 	} else if len(p.Models) > 0 && use.Model != p.Model {
 		note = fmt.Sprintf("profile %q does not list model %q, so it gets the profile's own settings", name, use.Model)
 	}
-	llm = LLM{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: use.Model, ContextTokens: use.ContextTokens, Params: use.Params}
+	client = llm.Client{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: use.Model, ContextTokens: use.ContextTokens, Params: use.Params}
 	if use.RunTokens != nil {
-		llm.RunTokens = *use.RunTokens
+		client.RunTokens = *use.RunTokens
 	}
-	return llm, note, nil
+	return client, note, nil
 }

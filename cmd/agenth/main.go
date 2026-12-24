@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,7 +21,10 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 
-	"agenth/internal/agent"
+	"github.com/Israel-Laguan/agenth/internal/acpserver"
+	"github.com/Israel-Laguan/agenth/internal/agent"
+	"github.com/Israel-Laguan/agenth/internal/llm"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
 const usage = `agenth - a minimal agent with MCP and ACP support
@@ -86,13 +90,13 @@ func run(ctx context.Context, args []string) error {
 	net := flags.Bool("net", false, "")
 	noSandbox := flags.Bool("no-sandbox", false, "")
 	requireChange := flags.Bool("require-change", false, "")
-	version := flags.Bool("version", false, "")
+	showVersion := flags.Bool("version", false, "")
 	mcpFile := flags.String("mcp", "", "")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *version {
-		fmt.Println("agenth", agent.Version)
+	if *showVersion {
+		fmt.Println("agenth", version)
 		return nil
 	}
 	set := map[string]bool{}
@@ -113,28 +117,28 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 
-	var llm agent.LLM
+	var client llm.Client
 	var err error
 	if set["profile"] {
 		var note string
-		if llm, note, err = agent.LoadProfile(*profile, *model); note != "" {
+		if client, note, err = loadProfile(*profile, *model); note != "" {
 			status("%s", note)
 		}
 	} else {
-		llm, err = envLLM()
-		llm.Model = cmp.Or(*model, llm.Model)
+		client, err = envLLM()
+		client.Model = cmp.Or(*model, client.Model)
 	}
 	if err != nil {
 		return err
 	}
-	llm.BaseURL = cmp.Or(llm.BaseURL, agent.DefaultBaseURL)
-	llm.ContextTokens = cmp.Or(llm.ContextTokens, agent.DefaultContextTokens)
-	if llm.Model == "" {
+	client.BaseURL = cmp.Or(client.BaseURL, defaultBaseURL)
+	client.ContextTokens = cmp.Or(client.ContextTokens, defaultContextTokens)
+	if client.Model == "" {
 		return errors.New("no model: set it in the profile, with -model or in AGENTH_MODEL (see agenth -h)")
 	}
 	var servers []acp.McpServer
 	if *mcpFile != "" {
-		if servers, err = agent.LoadMCPConfig(*mcpFile); err != nil {
+		if servers, err = tools.LoadMCPConfig(*mcpFile); err != nil {
 			return err
 		}
 	}
@@ -149,8 +153,8 @@ func run(ctx context.Context, args []string) error {
 		if set["require-change"] {
 			return errors.New("-require-change needs -p or -f")
 		}
-		status("ready, waiting for ACP on stdin (model %s)", describe(llm))
-		agent.ServeACP(ctx, llm, servers, os.Stdin, os.Stdout)
+		status("ready, waiting for ACP on stdin (model %s)", describe(client))
+		acpserver.Serve(ctx, client, servers, version, os.Stdin, os.Stdout)
 		return nil
 	}
 	if set["f"] {
@@ -163,15 +167,22 @@ func run(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*prompt) == "" {
 		return errors.New("the prompt is empty")
 	}
-	return runOnce(ctx, llm, agent.Options{Dir: *dir, Servers: servers, Sandbox: !*noSandbox, Net: *net, RequireChange: *requireChange}, *prompt)
+	keyFile, _ := configPath() // without a home it is relative, and need not exist
+	if keyFile, err = filepath.Abs(keyFile); err != nil {
+		return err
+	}
+	return runOnce(ctx, client, agent.Options{
+		Dir: *dir, Servers: servers, Version: version, RequireChange: *requireChange,
+		Sandbox: !*noSandbox, Net: *net, KeyFile: keyFile,
+	}, *prompt)
 }
 
-func envLLM() (agent.LLM, error) {
-	llm := agent.LLM{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
+func envLLM() (llm.Client, error) {
+	client := llm.Client{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
 	for _, name := range []string{"AGENTH_CONTEXT_TOKENS", "AGENTH_RUN_TOKENS"} {
-		to := &llm.ContextTokens
+		to := &client.ContextTokens
 		if name == "AGENTH_RUN_TOKENS" {
-			to = &llm.RunTokens
+			to = &client.RunTokens
 		}
 		v := os.Getenv(name)
 		if v == "" {
@@ -179,21 +190,21 @@ func envLLM() (agent.LLM, error) {
 		}
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			return llm, fmt.Errorf("%s must be a positive number, not %q", name, v)
+			return client, fmt.Errorf("%s must be a positive number, not %q", name, v)
 		}
 		*to = n
 	}
-	return llm, nil
+	return client, nil
 }
 
-func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt string) error {
-	s, err := agent.NewSession(ctx, llm, opts)
+func runOnce(ctx context.Context, client llm.Client, opts agent.Options, prompt string) error {
+	s, err := agent.NewSession(ctx, client, opts)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = s.Close() }()
-	status("working (model %s)", describe(llm))
-	reply, err := s.Run(ctx, prompt, runLog(llm.APIKey, status))
+	status("working (model %s)", describe(client))
+	reply, err := s.Run(ctx, prompt, runLog(client.APIKey, status))
 	if reply != "" {
 		fmt.Println(reply)
 	}
@@ -206,12 +217,12 @@ func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt stri
 }
 
 // describe shows the params too, as an API may ignore a misspelled one in silence.
-func describe(llm agent.LLM) string {
-	if len(llm.Params) == 0 {
-		return llm.Model
+func describe(client llm.Client) string {
+	if len(client.Params) == 0 {
+		return client.Model
 	}
-	params, _ := json.Marshal(llm.Params) // it was read as JSON
-	return fmt.Sprintf("%s, params %s", llm.Model, params)
+	params, _ := json.Marshal(client.Params) // it was read as JSON
+	return fmt.Sprintf("%s, params %s", client.Model, params)
 }
 
 // status writes one line. Text from a model, a server or an API cannot fake

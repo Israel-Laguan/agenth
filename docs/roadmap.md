@@ -1,28 +1,9 @@
-# Backlog
+# Roadmap
 
-The goal is a version agentd can use for real work. agenth stays small: what
-belongs to the coordinator (memory, approvals, retries across tasks, choosing an
-agent) is agentd's.
+agenth stays small. What belongs to the coordinator (memory, approvals, retries across tasks, choosing an agent)
+is agentd's. P2 comes before P3.
 
-## In agentd
-
-agenth is usable without these. They make it convenient. A2 to A5 are described in the
-[findings](stress-test-findings.md#under-agentd).
-
-| Item | Why |
-| --- | --- |
-| Show agenth's stop reason to the person, and in the timeline (A2). | They read only "the agent reported no outcome", after 3 paid attempts. |
-| Allow the tools of other MCP servers (A3). | All are refused, so `-mcp` is of no use there. |
-| Do not read "429" in an MCP server's stderr as a quota problem (A4). | The task waits for a quota that is not the problem. |
-| Record the tokens of a cancelled attempt, or one past its deadline (A5). | They are missing from the task's cost. |
-| Read the tokens of a failed prompt from `data.usage` in the ACP error. | agenth reports them there, but agentd still records 0. |
-| Download a pinned agenth version and check its checksum. | Today you install it yourself. |
-| Choose the agent by project. | Routes know the stage and whether files change, not the project. |
-| Wait out rate limits and outages. | A long rate limit, or half a minute of provider errors, ends the task. Free models hit this often. |
-| Log how each attempt ended. | The daemon's log does not say that a task failed. |
-| Fix the links to agenth's old `docs/`, and the README's "unmaintained harness". | Those files are only in agenth's history now. |
-
-## Next in agenth
+## Next
 
 | Item | Priority |
 | --- | --- |

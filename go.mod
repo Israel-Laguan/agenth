@@ -1,4 +1,4 @@
-module agenth
+module github.com/Israel-Laguan/agenth
 
 go 1.26.2
 

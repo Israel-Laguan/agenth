@@ -1,4 +1,5 @@
-package agent
+// Package acpserver lets a parent process drive the agent over ACP.
+package acpserver
 
 import (
 	"context"
@@ -10,20 +11,26 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/Israel-Laguan/agenth/internal/agent"
+	"github.com/Israel-Laguan/agenth/internal/llm"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
-// ServeACP takes orders from a parent process over in and out until it
+// Serve takes orders from a parent process over in and out until it
 // disconnects or ctx ends. servers are added to those each session asks for.
-func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reader, out io.Writer) {
+func Serve(ctx context.Context, client llm.Client, servers []acp.McpServer, version string, in io.Reader, out io.Writer) {
 	ctx, end := context.WithCancel(ctx)
 	defer end()
-	a := &acpAgent{ctx: ctx, llm: llm, servers: servers, sessions: map[acp.SessionId]*acpSession{}, ready: make(chan struct{})}
+	a := &acpAgent{ctx: ctx, client: client, servers: servers, version: version, sessions: map[acp.SessionId]*acpSession{}, ready: make(chan struct{})}
 	fromParent, toSDK := io.Pipe()
 	defer func() { _ = fromParent.Close() }()
 	go a.readInput(in, toSDK, out)
-	a.conn = acp.NewAgentSideConnection(a, out, fromParent)
+	a.conn = acp.NewAgentSideConnection(a, countAnswers{out, &a.unanswered}, fromParent)
 	a.conn.SetLogger(slog.New(slog.DiscardHandler))
 	close(a.ready)
 	select {
@@ -35,11 +42,18 @@ func ServeACP(ctx context.Context, llm LLM, servers []acp.McpServer, in io.Reade
 	a.mu.Unlock()
 	a.starting.Wait() // their MCP servers already run
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	for _, s := range a.sessions {
 		s.close()
 	}
+	a.mu.Unlock() // some answers need it
+	// The SDK answers in the background, and agenth exits after this.
+	for end := time.Now().Add(answerTimeout); a.unanswered.Load() > 0 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 }
+
+// answerTimeout is short, as by then every request is cancelled.
+const answerTimeout = time.Second
 
 // unverifiedKey is where a prompt that ended normally says why its work is not
 // verified. agentd reads it.
@@ -47,8 +61,9 @@ const unverifiedKey = "agenth/unverified"
 
 type acpAgent struct {
 	ctx     context.Context // ends when the parent is gone
-	llm     LLM
+	client  llm.Client
 	servers []acp.McpServer
+	version string
 	conn    *acp.AgentSideConnection
 	ready   chan struct{} // closed once conn is set
 
@@ -56,11 +71,12 @@ type acpAgent struct {
 	sessions map[acp.SessionId]*acpSession
 	starting sync.WaitGroup // sessions not in the map yet
 
-	requests sync.Map // request by JSON-RPC id
+	requests   sync.Map     // request by JSON-RPC id
+	unanswered atomic.Int64 // requests the SDK has
 }
 
 type acpSession struct {
-	*Session
+	*agent.Session
 	ctx     context.Context // ends when the session closes
 	end     context.CancelFunc
 	running sync.Mutex      // held for one prompt at a time
@@ -82,7 +98,7 @@ func (s *acpSession) close() {
 func (a *acpAgent) Initialize(context.Context, acp.InitializeRequest) (acp.InitializeResponse, error) {
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
-		AgentInfo:       &acp.Implementation{Name: "agenth", Version: Version},
+		AgentInfo:       &acp.Implementation{Name: "agenth", Version: a.version},
 		AuthMethods:     []acp.AuthMethod{},
 		AgentCapabilities: acp.AgentCapabilities{
 			McpCapabilities:     acp.McpCapabilities{Http: true},
@@ -104,7 +120,7 @@ func (a *acpAgent) NewSession(ctx context.Context, p acp.NewSessionRequest) (acp
 	defer cancel()
 	defer context.AfterFunc(a.ctx, cancel)()
 	servers := append(append([]acp.McpServer{}, a.servers...), p.McpServers...)
-	inner, err := NewSession(ctx, a.llm, Options{Dir: p.Cwd, Servers: servers, Attended: true})
+	inner, err := agent.NewSession(ctx, a.client, agent.Options{Dir: p.Cwd, Servers: servers, Version: a.version, Attended: true})
 	if err != nil {
 		return acp.NewSessionResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
 	}
@@ -186,18 +202,18 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled, Usage: usage}, nil
 	case err == nil:
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage}, nil
-	case errors.Is(err, ErrCommandFailed):
+	case errors.Is(err, agent.ErrCommandFailed):
 		explain()
 		// The parent may count a report the model made before, so tell it too.
 		meta, _ := acp.NewMeta(map[string]any{unverifiedKey: err.Error()}) // a string always encodes
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage, Meta: meta}, nil
-	case errors.Is(err, ErrStuck), errors.Is(err, ErrRepeating), errors.Is(err, ErrFailing), errors.Is(err, ErrMaxTurns), errors.Is(err, ErrRunTokens):
+	case errors.Is(err, agent.ErrStuck), errors.Is(err, agent.ErrRepeating), errors.Is(err, agent.ErrFailing), errors.Is(err, agent.ErrMaxTurns), errors.Is(err, llm.ErrRunTokens):
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
-	case errors.Is(err, ErrMaxTokens):
+	case errors.Is(err, agent.ErrMaxTokens):
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTokens, Usage: usage}, nil
-	case errors.Is(err, ErrRefused):
-		if s.forgot {
+	case errors.Is(err, agent.ErrRefused):
+		if s.Forgot() {
 			err = fmt.Errorf("%w; what the tools did before that is not undone", err)
 		}
 		explain()
@@ -231,14 +247,14 @@ func promptText(blocks []acp.ContentBlock) (string, error) {
 
 // observer streams a run to the parent, and asks it before any tool that can
 // change something.
-func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession, say func(string)) Observer {
+func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession, say func(string)) agent.Observer {
 	// A failed update means the parent is gone, which also ends ctx.
 	send := func(u acp.SessionUpdate) {
 		_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: id, Update: u})
 	}
-	return Observer{
+	return agent.Observer{
 		Text: say,
-		ToolStart: func(callID string, t Tool, args json.RawMessage) {
+		ToolStart: func(callID string, t tools.Tool, args json.RawMessage) {
 			send(acp.StartToolCall(acp.ToolCallId(callID), t.Title,
 				acp.WithStartKind(t.Kind), acp.WithStartStatus(acp.ToolCallStatusPending), acp.WithStartRawInput(args)))
 		},
@@ -255,7 +271,7 @@ func (a *acpAgent) observer(ctx context.Context, id acp.SessionId, s *acpSession
 			send(acp.UpdateToolCall(acp.ToolCallId(callID), acp.WithUpdateStatus(status),
 				acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock(output))})))
 		},
-		Allow: func(ctx context.Context, callID string, t Tool, args json.RawMessage) (bool, error) {
+		Allow: func(ctx context.Context, callID string, t tools.Tool, args json.RawMessage) (bool, error) {
 			if t.Kind == acp.ToolKindRead || s.allowed[t.Name] {
 				return true, nil
 			}

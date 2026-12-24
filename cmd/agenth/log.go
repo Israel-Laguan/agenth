@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"agenth/internal/agent"
+	"github.com/Israel-Laguan/agenth/internal/agent"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
 // maxLogged is how many bytes of a call and of its result the log shows.
@@ -53,7 +54,7 @@ func runLog(apiKey string, logf func(string, ...any)) agent.Observer {
 		Asked: func(took time.Duration, in, out int) {
 			logf("model: %s, %d tokens in, %d out", took.Round(100*time.Millisecond), in, out)
 		},
-		ToolStart: func(_ string, t agent.Tool, args json.RawMessage) {
+		ToolStart: func(_ string, t tools.Tool, args json.RawMessage) {
 			started, name = time.Now(), hide(t.Title)
 			text := hideInJSON(args, hide)
 			if len(text) > maxLogged {

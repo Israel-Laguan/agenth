@@ -1,19 +1,30 @@
-package agent
+package llm
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/Israel-Laguan/agenth/internal/llmtest"
 )
 
+// serve answers with one body after another, then says "done".
+func serve(t *testing.T, replies ...string) (Client, *[]string) {
+	t.Helper()
+	old := RetryDelay
+	RetryDelay = time.Millisecond
+	t.Cleanup(func() { RetryDelay = old })
+	url, got := llmtest.Serve(t, replies...)
+	return Client{BaseURL: url}, got
+}
+
 func TestModelRetries(t *testing.T) {
-	defer func(d time.Duration) { retryDelay = d }(retryDelay)
-	retryDelay = time.Millisecond
+	defer func(d time.Duration) { RetryDelay = d }(RetryDelay)
+	RetryDelay = time.Millisecond
 	for name, c := range map[string]struct {
 		status, failures int
 		retryAfter       string
@@ -44,7 +55,7 @@ func TestModelRetries(t *testing.T) {
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
 		}))
 		start := time.Now()
-		_, err := LLM{BaseURL: web.URL}.complete(context.Background(), nil, nil)
+		_, err := Client{BaseURL: web.URL}.Complete(context.Background(), nil, nil)
 		took := time.Since(start)
 		web.Close()
 		if (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
@@ -57,8 +68,8 @@ func TestModelRetries(t *testing.T) {
 }
 
 func TestErrorInsideReplyIsRetried(t *testing.T) {
-	defer func(d time.Duration) { retryDelay = d }(retryDelay)
-	retryDelay = time.Millisecond
+	defer func(d time.Duration) { RetryDelay = d }(RetryDelay)
+	RetryDelay = time.Millisecond
 	for name, c := range map[string]struct {
 		limited, failures, requests int
 		err                         string
@@ -79,34 +90,11 @@ func TestErrorInsideReplyIsRetried(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(reply))
 		}))
-		_, err := LLM{BaseURL: web.URL}.complete(context.Background(), nil, nil)
+		_, err := Client{BaseURL: web.URL}.Complete(context.Background(), nil, nil)
 		web.Close()
 		if requests != c.requests || (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
 			t.Errorf("%s: %d requests, err %v", name, requests, err)
 		}
-	}
-}
-
-func TestMCPCallTimesOut(t *testing.T) {
-	defer func(d time.Duration) { mcpCallTimeout = d }(mcpCallTimeout)
-	mcpCallTimeout = 100 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	server := mcp.NewServer(&mcp.Implementation{Name: "slow", Version: "1"}, nil)
-	mcp.AddTool(server, &mcp.Tool{Name: "hang"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		<-ctx.Done() // ignores its own cancellation, as a stuck server would
-		return nil, nil, ctx.Err()
-	})
-	here, there := mcp.NewInMemoryTransports()
-	if _, err := server.Connect(ctx, there, nil); err != nil {
-		t.Fatal(err)
-	}
-	conn, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, here, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := callMCP(ctx, conn, "hang", []byte("{}")); err == nil || !strings.Contains(err.Error(), "no answer after 100ms") {
-		t.Errorf("err %v", err)
 	}
 }
 
@@ -120,13 +108,44 @@ func TestAPIErrorShowsOnlyItsMessage(t *testing.T) {
 		"400| \n":                  "model API: 400 Bad Request: the API gave no reason",
 		`400|not JSON`:             "model API: 400 Bad Request: not JSON",
 	} {
-		llm, _ := model(t, reply)
-		if _, err := llm.complete(context.Background(), nil, nil); err == nil || err.Error() != want {
+		client, _ := serve(t, reply)
+		if _, err := client.Complete(context.Background(), nil, nil); err == nil || err.Error() != want {
 			t.Errorf("%s: %v, want %s", reply, err, want)
 		}
 	}
 	// In a reply with status 200, only the code says that it is a rate limit.
 	if got := apiMessage([]byte(`{"error":{"code":429,"message":"slow down"},"user_id":"user_1"}`)); got != "429: slow down" {
 		t.Error(got)
+	}
+}
+
+func TestBrokenResponsesAreRetried(t *testing.T) {
+	for name, reply := range map[string]string{
+		"only an error":     `{"error":{"code":502,"message":"overloaded"}}`,
+		"HTML":              `<html>Bad gateway</html>`,
+		"nothing":           ``,
+		"no choices":        `{"choices":[]}`,
+		"timeout":           `408|slow`,
+		"error, but stop":   `{"choices":[{"finish_reason":"stop","error":{"code":502},"message":{"content":"ha"}}]}`,
+		"error, no details": `{"choices":[{"finish_reason":"error","message":{"content":"ha"}}]}`,
+	} {
+		client, got := serve(t, reply)
+		if out, err := client.Complete(context.Background(), nil, nil); err != nil || *out.Choices[0].Message.Content != "done" || len(*got) != 2 {
+			t.Errorf("%s: %d requests, err %v", name, len(*got), err)
+		}
+	}
+	// A null error is none, and a reply agenth cannot read costs tokens each time.
+	for name, reply := range map[string]string{"null error": `{"choices":[{"error":null,"message":{"content":"done"}}]}`, "odd shape": `{"choices":[{"message":{"content":[1]}}]}`} {
+		client, got := serve(t, reply)
+		if _, err := client.Complete(context.Background(), nil, nil); len(*got) != 1 {
+			t.Errorf("%s: %d requests, err %v", name, len(*got), err)
+		}
+	}
+}
+
+func TestContentParts(t *testing.T) {
+	var m Message
+	if err := json.Unmarshal([]byte(`{"content":["a",{"type":"thinking","thinking":[{"type":"text","text":"b"}]},{"type":"thinking","thinking":"c"},{"type":"text","text":"d"}]}`), &m); err != nil || *m.Content != "ad" || m.Thinking != "bc" {
+		t.Errorf("%v, %+v", err, m)
 	}
 }

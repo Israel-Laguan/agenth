@@ -1,4 +1,4 @@
-package agent
+package tools
 
 import (
 	"context"
@@ -69,6 +69,7 @@ type mcpServer struct {
 	config    acp.McpServer
 	dir, mark string
 	name      string
+	version   string // of agenth
 	conn      *mcp.ClientSession
 	ended     chan struct{} // closed once conn has ended
 	stop      func()        // ends the server and what it started
@@ -113,7 +114,7 @@ func (m *mcpServer) connect(ctx context.Context) error {
 		return errors.New("unsupported MCP transport: use stdio or http")
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: Version}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "agenth", Version: m.version}, nil)
 	// From 2026-07-28 on, the SDK asks something first that some servers do not
 	// know and never answer.
 	conn, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
@@ -195,9 +196,9 @@ func (m *mcpServer) call(ctx context.Context, tool string, args json.RawMessage)
 	return out, err
 }
 
-// addMCP connects one server and adds its tools to the session.
-func (s *Session) addMCP(ctx context.Context, dir, mark string, server acp.McpServer) error {
-	m := &mcpServer{config: server, dir: dir, mark: mark}
+// addMCP connects one server and adds its tools to the set.
+func (s *Set) addMCP(ctx context.Context, dir, mark string, server acp.McpServer) error {
+	m := &mcpServer{config: server, dir: dir, mark: mark, version: s.version}
 	if err := m.connect(ctx); err != nil {
 		return err
 	}
@@ -218,10 +219,10 @@ func (s *Session) addMCP(ctx context.Context, dir, mark string, server acp.McpSe
 				return m.call(ctx, t.Name, args)
 			},
 		}
-		if slices.ContainsFunc(s.tools, func(have Tool) bool { return have.Name == tool.Name }) {
+		if slices.ContainsFunc(s.List, func(have Tool) bool { return have.Name == tool.Name }) {
 			return fmt.Errorf("MCP server %q: duplicate tool name %q", m.name, tool.Name)
 		}
-		s.tools = append(s.tools, tool)
+		s.List = append(s.List, tool)
 	}
 	return nil
 }
