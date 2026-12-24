@@ -36,7 +36,8 @@ Options:
   -C dir        working directory for -p and -f (default ".")
   -mcp file     JSON file with "mcpServers" to connect
   -net          give sandboxed commands network access
-  -no-sandbox   run commands without the sandbox
+  -no-sandbox   run commands without the sandbox, with all your rights; bubblewrap
+                is then not needed
   -require-change
                 fail if no file in the working directory was changed
   -version      show the version
@@ -54,6 +55,7 @@ Environment:
 
 With -p and -f, commands run without asking, in a bubblewrap sandbox (Linux):
 they can only write to the working directory and a private /tmp, with no network.
+This needs the bubblewrap package (bwrap); without it agenth stops.
 Over ACP there is no sandbox, and the parent is asked first.
 `
 

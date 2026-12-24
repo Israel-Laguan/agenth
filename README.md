@@ -40,8 +40,24 @@ sha256sum -c --ignore-missing checksums.txt &&
 ```
 
 Or build it from a clone with `go install ./cmd/agenth`. `agenth -version` shows
-which one you have. On its own it also needs `bash` and, on Linux,
-[bubblewrap](https://github.com/containers/bubblewrap).
+which one you have.
+
+agenth also needs `bash`, and one package that does not come with it:
+**[bubblewrap](https://github.com/containers/bubblewrap)** (`bwrap`), the sandbox for
+commands with `-p` and `-f`. Without it these stop with an error. Install it with your
+package manager, for example:
+
+```sh
+sudo apt install bubblewrap   # Debian, Ubuntu; elsewhere: dnf install, pacman -S
+```
+
+Use 0.12.0 or later, or your distribution's security update: older versions have
+[CVE-2026-87766](https://github.com/containers/bubblewrap/security/advisories/GHSA-pxhw-h44j-8pfx).
+agenth does not check the version.
+
+You do not need bubblewrap over ACP, as under agentd, or with `-no-sandbox`. That
+flag gives commands your user's full rights, so use it only where something else
+isolates them, such as a container. See [Safety](#safety).
 
 It runs on Linux. It also compiles for macOS, but is not tested there.
 

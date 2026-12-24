@@ -532,7 +532,7 @@ func TestNoSandboxMeansNoRun(t *testing.T) {
 		cmd.Env = append(cmd.Env, "PATH="+t.TempDir())
 		return output(cmd)
 	}
-	if _, stderr, err := run("-p", "x"); err == nil || !strings.Contains(stderr, "use -no-sandbox") || m.count() != 0 {
+	if _, stderr, err := run("-p", "x"); err == nil || !strings.Contains(stderr, "install the bubblewrap package, or use -no-sandbox") || m.count() != 0 {
 		t.Errorf("stderr %q, err %v, %d requests", stderr, err, m.count())
 	}
 	if stdout, stderr, err := run("-no-sandbox", "-p", "x"); err != nil || stdout != "ran\n" {
