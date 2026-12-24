@@ -212,7 +212,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 	s.bashFailed = false
 	before := ""
 	if s.requireChange {
-		before = tools.Fingerprint(s.root)
+		before = s.tools.Fingerprint()
 	}
 	for range maxTurns {
 		if err := ctx.Err(); err != nil {
@@ -287,7 +287,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 				reminder, problem = emptyAnswer, ErrNoAnswer
 			case s.bashFailed:
 				reminder, problem = commandFailed, ErrCommandFailed
-			case s.requireChange && tools.Fingerprint(s.root) == before:
+			case s.requireChange && s.tools.Fingerprint() == before:
 				reminder, problem = nothingChanged, ErrNoChange
 			}
 			if problem == nil || reminded[problem] {
@@ -329,7 +329,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			key := untimed.String()
 			if seen[key] && !waiting {
 				before := files
-				if files = tools.Fingerprint(s.root); before != "" && files != before {
+				if files = s.tools.Fingerprint(); before != "" && files != before {
 					clear(seen) // the same test run after an edit is not a repeat
 				}
 			}
