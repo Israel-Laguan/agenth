@@ -13,16 +13,18 @@ import (
 type fileState struct {
 	meta  string
 	ctime int64
-	sum   string // of the content; "" if it cannot be read
+	sum   string // of the content, once the file has changed; "" if unknown
 	// changes counts those seen, so that meta can go back without hiding one.
 	changes int
 }
 
 // Fingerprint changes when any file in the directory does, whichever tool did it.
 // It skips .git, which even "git status" writes to.
-// The first one reads every file, later ones only those whose ctime has changed.
-// So it sees an edit that sets the old mtime again, as "cp -p" does, and is not
-// misled by a chmod that changes nothing. It is "" if ctx ends first.
+// It reads only files whose ctime has changed. So it sees an edit that sets the old
+// mtime again, as "cp -p" does. It is "" if ctx ends first.
+// shortcut: a chmod that changes nothing counts once per file, as the old content
+// is not known. Read every file the first time if that matters more than the
+// wait, which can be minutes with large files.
 func (s *Set) Fingerprint(ctx context.Context) string {
 	files := map[string]fileState{}
 	h := sha256.New()
@@ -49,12 +51,13 @@ func (s *Set) Fingerprint(ctx context.Context) string {
 		now := fileState{meta: fmt.Sprint(info.Mode(), info.Size(), info.ModTime().UnixNano()), ctime: ctime(info)}
 		old, known := s.files[path]
 		now.sum, now.changes = old.sum, old.changes
-		if !known || old.meta != now.meta || old.ctime != now.ctime {
-			now.sum = "not a regular file"
-			if info.Mode().IsRegular() {
+		regular := info.Mode().IsRegular()
+		if known && (old.meta != now.meta || regular && old.ctime != now.ctime) {
+			now.sum = ""
+			if regular {
 				now.sum = contentSum(ctx, s.root, path)
 			}
-			if known && (old.meta != now.meta || now.sum == "" || now.sum != old.sum) {
+			if old.meta != now.meta || now.sum == "" || now.sum != old.sum {
 				now.changes++
 			}
 		}

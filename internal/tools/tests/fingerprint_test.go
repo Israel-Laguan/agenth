@@ -28,7 +28,8 @@ func TestFingerprint(t *testing.T) {
 	}{
 		{"cat f", false},
 		{"echo x > .git/log", false},
-		{"chmod 644 g", false}, // it had that mode, and the content is known from the start
+		{"chmod 644 g", true},  // it had that mode, but the old content is not known
+		{"chmod 644 g", false}, // now it is
 		{"echo 1 > f", true},
 		{"touch -r f ref; echo 2 > f; touch -r ref f; rm ref", true}, // same size and mtime
 		{"touch -r f ref; echo 3 > f; touch -r ref f; rm ref", true},
