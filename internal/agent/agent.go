@@ -334,7 +334,10 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			key := untimed.String()
 			if seen[key] && !waiting {
 				before := files
-				if files = s.tools.Fingerprint(ctx); before != "" && files != before {
+				if files = s.tools.Fingerprint(ctx); files == "" {
+					return "", ctx.Err()
+				}
+				if before != "" && files != before {
 					clear(seen) // the same test run after an edit is not a repeat
 				}
 			}

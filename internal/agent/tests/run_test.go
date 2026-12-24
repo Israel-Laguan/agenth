@@ -258,3 +258,29 @@ func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
 		t.Errorf("err %v", err)
 	}
 }
+
+// On the last turn nothing after the repeat check looks at the context.
+func TestCancelInTheLastRepeatCheck(t *testing.T) {
+	const turns = 100
+	var calls []string
+	for i := range turns {
+		if i%33 == 0 { // the first, two repeats, and the last turn
+			calls = append(calls, bashOf("echo again"))
+		} else {
+			calls = append(calls, bashOf(fmt.Sprint("echo ", i)))
+		}
+	}
+	client, got := llmtests.Serve(t, calls...)
+	s, _ := session(t, client)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ended := 0
+	_, err := s.Run(ctx, "x", agent.Observer{ToolEnd: func(string, string, bool) {
+		if ended++; ended == turns {
+			cancel()
+		}
+	}})
+	if !errors.Is(err, context.Canceled) || len(*got) != turns {
+		t.Errorf("err %v after %d requests", err, len(*got))
+	}
+}
