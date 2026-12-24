@@ -206,8 +206,8 @@ Two things to know about agentd today:
   repeat, and neither is a command with `sleep`, so work and waiting go on.
   An MCP call may take 5 minutes.
 - **MCP failures:** a server that does not start ends the session, so that a task never
-  runs without its tools. One that ends later is started again at the next call. The
-  call it ended in is not repeated, as it may have done its work.
+  runs without its tools. One that ends later is started again. The call it ended in
+  is not repeated, as it may have done its work.
 - **Token budget:** `run_tokens` in the profile, or `AGENTH_RUN_TOKENS`, stops a run
   before the next request once it has used that many tokens, input included. There
   is no limit by default, and no effect if the API reports no usage.

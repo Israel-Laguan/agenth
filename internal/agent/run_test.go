@@ -507,7 +507,8 @@ func TestPipesDoNotHideFailures(t *testing.T) {
 	}
 }
 
-// The first call to a dead server says so. The next one starts it again.
+// The call a server ends in says so and is not repeated. The next one works, also
+// after a server that ended between two calls.
 func TestMCPServerIsStartedAgain(t *testing.T) {
 	s, dir := session(t, LLM{})
 	script := `echo start >> starts
@@ -517,6 +518,7 @@ while read -r line; do
 	*'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"m","version":"1"}}' ;;
 	*'"tools/list"'*) r='{"tools":[{"name":"t","inputSchema":{"type":"object"}}]}' ;;
 	*die*) echo call >> calls; exit 1 ;;
+	*later*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"bye\"}]}}"; exit 0 ;;
 	*'"tools/call"'*) r='{"content":[{"type":"text","text":"hi"}]}' ;;
 	*) continue ;;
 	esac
@@ -526,14 +528,15 @@ done`
 		t.Fatal(err)
 	}
 	run := s.tools[len(s.tools)-1].Run
-	for i, c := range []struct{ args, out string }{{`{"a":1}`, "hi\n"}, {`{"a":"die"}`, ""}, {`{"a":1}`, "hi\n"}, {`{"a":1}`, "hi\n"}} {
+	for i, c := range []struct{ args, out string }{{`{"a":1}`, "hi\n"}, {`{"a":"die"}`, ""}, {`{"a":1}`, "hi\n"}, {`{"a":"later"}`, "bye\n"}, {`{"a":1}`, "hi\n"}} {
+		time.Sleep(100 * time.Millisecond) // for the end after "later" to be seen
 		if out, err := run(context.Background(), json.RawMessage(c.args)); out != c.out || (err == nil) != (c.out != "") {
 			t.Errorf("call %d: %q, %v", i, out, err)
 		}
 	}
 	starts, _ := os.ReadFile(filepath.Join(dir, "starts"))
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
-	if string(starts) != "start\nstart\n" || string(calls) != "call\n" {
+	if string(starts) != "start\nstart\nstart\n" || string(calls) != "call\n" {
 		t.Errorf("started %q, deadly calls %q", starts, calls)
 	}
 }
@@ -571,10 +574,24 @@ func TestCallIsNotRepeatedAfterALostSession(t *testing.T) {
 	}
 }
 
+// The headers can hold a key, which is not for another site.
+func TestMCPHeadersDoNotFollowARedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("another site got %s with Authorization %q", r.Method, r.Header.Get("Authorization"))
+	}))
+	defer other.Close()
+	web := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer web.Close()
+	s, dir := session(t, LLM{})
+	server := &acp.McpServerHttpInline{Name: "m", Url: web.URL, Headers: []acp.HttpHeader{{Name: "Authorization", Value: "key"}}}
+	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: server}); err == nil {
+		t.Error("the redirect was followed")
+	}
+}
+
+// The SDK gives up after 5 s.
 func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
-	old := mcpCloseTimeout
-	mcpCloseTimeout = 200 * time.Millisecond
-	defer func() { mcpCloseTimeout = old }()
+	t.Parallel()
 	server := mcp.NewServer(&mcp.Implementation{Name: "m", Version: "1"}, nil)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	dropped, release := make(chan struct{}), make(chan struct{})
@@ -602,7 +619,7 @@ func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
 		if err == nil {
 			t.Error("the hanging server is not reported")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Error("Close waits for the server")
 	}
 	select {
