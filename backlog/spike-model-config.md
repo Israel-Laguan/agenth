@@ -111,13 +111,13 @@ Also decide:
 
 `backlog/model-config-findings.md`, at most 300 lines:
 
-- [ ] The recommendation first: the format, a full example, and why the others lost
-- [ ] Rules for precedence, unlisted models, protected fields and errors
-- [ ] A quirk table: API and model, quirk, source or experiment, and whether config can
+- [x] The recommendation first: the format, a full example, and why the others lost
+- [x] Rules for precedence, unlisted models, protected fields and errors
+- [x] A quirk table: API and model, quirk, source or experiment, and whether config can
       express it, it needs code, or agenth should not support it
-- [ ] What agenth should do for every model without being told
-- [ ] The smallest first version, and what to leave for later
-- [ ] What was not tested, and what would change the recommendation
+- [x] What agenth should do for every model without being told
+- [x] The smallest first version, and what to leave for later
+- [x] What was not tested, and what would change the recommendation
 
 Stop when four models are tested and the recommendation handles all three cases, or when
 more evidence no longer changes it. If two formats are close, show both and ask.

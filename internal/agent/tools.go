@@ -201,7 +201,10 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 		}
 	}
 	if errors.Is(err, exec.ErrWaitDelay) { // bash succeeded, but its output is still held open
-		err, note = nil, stillRuns
+		err = nil
+		if note == "" {
+			note = stillRuns
+		}
 	}
 	return out.String() + note, err
 }

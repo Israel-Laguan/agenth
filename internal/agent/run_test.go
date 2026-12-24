@@ -213,13 +213,8 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 	for i := range 14 {
 		timed = append(timed, callOf("read_file", map[string]string{"path": fmt.Sprintf("%dms.txt", i+1)}))
 	}
-	outside, err := os.MkdirTemp("", "poll") // t.TempDir has "Test" in its path
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(outside) }()
-	log := filepath.Join(outside, "log")
-	elapsed := slices.Repeat([]string{bashOf("echo >> " + log + "; echo elapsed $(wc -l < " + log + ")s"), bashOf("true")}, 14)
+	// The log is in .git, as a change to any other file is progress of its own.
+	elapsed := slices.Repeat([]string{bashOf("mkdir -p .git; echo >> .git/log; echo elapsed $(wc -l < .git/log)s"), bashOf("true")}, 14)
 	for name, calls := range map[string][]string{
 		"files named like a time": timed, "a status with a time": elapsed,
 		"edits by command": edits, "files read again": reads, "waiting": polls,
@@ -387,21 +382,22 @@ func TestGroupThatCannotBeHeldEndsAtOnce(t *testing.T) {
 		t.Skip("needs bash")
 	}
 	bin := t.TempDir()
-	if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("PATH", bin)
-	left := &groups{}
-	raw, _ := json.Marshal(map[string]string{"command": "/bin/rm " + bin + "/bash; /bin/sleep 60 >/dev/null 2>&1 & echo $!"})
-	out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
-	pid, _, _ := strings.Cut(out, "\n")
-	for i := 0; alive(pid) && i < 100; i++ {
-		time.Sleep(20 * time.Millisecond)
+	for _, quiet := range []string{" >/dev/null 2>&1", ""} { // without it, the output stays open
+		if err := os.Symlink(bash, filepath.Join(bin, "bash")); err != nil {
+			t.Fatal(err)
+		}
+		left := &groups{}
+		raw, _ := json.Marshal(map[string]string{"command": "/bin/rm " + bin + "/bash; /bin/sleep 60" + quiet + " & echo $!"})
+		out, err := runBash(context.Background(), t.TempDir(), nil, left, raw)
+		pid, _, _ := strings.Cut(out, "\n")
+		for i := 0; alive(pid) && i < 100; i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err != nil || alive(pid) || len(left.kills) != 0 || !strings.Contains(out, "was stopped") {
+			t.Errorf("%q, %v, alive %v, %d kept", out, err, alive(pid), len(left.kills))
+		}
 	}
-	if err != nil || alive(pid) || len(left.kills) != 0 || !strings.Contains(out, "was stopped") {
-		t.Errorf("%q, %v, alive %v, %d kept", out, err, alive(pid), len(left.kills))
-	}
-	_ = left.kill()
 }
 
 func TestMCPServerThatCannotBeHeldIsRefused(t *testing.T) {
@@ -581,14 +577,20 @@ func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
 	defer func() { mcpCloseTimeout = old }()
 	server := mcp.NewServer(&mcp.Implementation{Name: "m", Version: "1"}, nil)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	release := make(chan struct{})
+	dropped, release := make(chan struct{}), make(chan struct{})
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
-			<-release
+			select {
+			case <-r.Context().Done():
+				close(dropped)
+			case <-release:
+			}
+			return
 		}
 		handler.ServeHTTP(w, r)
 	}))
 	defer web.Close()
+	defer close(release)
 	s, dir := session(t, LLM{})
 	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: &acp.McpServerHttpInline{Name: "m", Url: web.URL}}); err != nil {
 		t.Fatal(err)
@@ -603,7 +605,11 @@ func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("Close waits for the server")
 	}
-	close(release)
+	select {
+	case <-dropped:
+	case <-time.After(2 * time.Second):
+		t.Error("the request goes on after Close")
+	}
 }
 
 // A server's own environment cannot take the session's mark away.

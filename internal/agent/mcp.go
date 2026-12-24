@@ -21,10 +21,10 @@ import (
 
 const mcpConnectTimeout = 30 * time.Second
 
-// Changed in tests. The SDK takes up to 10 seconds to end a server of its own.
+// Changed in tests.
 var (
 	mcpCallTimeout  = 5 * time.Minute
-	mcpCloseTimeout = 12 * time.Second
+	mcpCloseTimeout = 10 * time.Second // for HTTP; the SDK has its own limit for stdio
 )
 
 // LoadMCPConfig reads the usual {"mcpServers": {"name": {...}}} JSON file.
@@ -155,14 +155,7 @@ func (t *heldTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 func (m *mcpServer) close() error {
 	defer func() { m.stop = func() {} }() // its process number may be used again
 	defer m.stop()
-	conn, closed := m.conn, make(chan error, 1)
-	go func() { closed <- conn.Close() }()
-	select {
-	case err := <-closed:
-		return err
-	case <-time.After(mcpCloseTimeout):
-		return fmt.Errorf("MCP server %q did not close in %s", m.name, mcpCloseTimeout)
-	}
+	return m.conn.Close()
 }
 
 // call restarts a server that has ended, but only repeats a call that never
@@ -259,7 +252,13 @@ func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args jso
 type headerTransport []acp.HttpHeader
 
 func (h headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
+	ctx := req.Context()
+	if req.Method == http.MethodDelete { // ends the session, and the SDK would wait forever
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, mcpCloseTimeout)
+		defer cancel() // nothing reads the answer
+	}
+	req = req.Clone(ctx)
 	for _, kv := range h {
 		req.Header.Set(kv.Name, kv.Value)
 	}
