@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,45 +14,20 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Israel-Laguan/agenth/internal/llm"
+	"github.com/Israel-Laguan/agenth/internal/llmtest"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
 // model answers with one body after another, then says "done".
-func model(t *testing.T, replies ...string) (LLM, *[]string) {
+func model(t *testing.T, replies ...string) (llm.Client, *[]string) {
 	t.Helper()
-	old := retryDelay
-	retryDelay = time.Millisecond
-	var got []string
-	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body strings.Builder
-		_, _ = fmt.Fprint(&body, must(readAll(r)))
-		got = append(got, body.String())
-		reply := `{"choices":[{"message":{"content":"done"}}]}`
-		if len(replies) > 0 {
-			reply, replies = replies[0], replies[1:]
-		}
-		if status, rest, ok := strings.Cut(reply, "|"); ok {
-			code := 0
-			_, _ = fmt.Sscan(status, &code)
-			w.WriteHeader(code)
-			reply = rest
-		}
-		_, _ = w.Write([]byte(reply))
-	}))
-	t.Cleanup(func() { web.Close(); retryDelay = old })
-	return LLM{BaseURL: web.URL}, &got
-}
-
-func readAll(r *http.Request) (string, error) {
-	var raw json.RawMessage
-	err := json.NewDecoder(r.Body).Decode(&raw)
-	return string(raw), err
-}
-
-func must(s string, err error) string {
-	if err != nil {
-		panic(err)
-	}
-	return s
+	old := llm.RetryDelay
+	llm.RetryDelay = time.Millisecond
+	t.Cleanup(func() { llm.RetryDelay = old })
+	url, got := llmtest.Serve(t, replies...)
+	return llm.Client{BaseURL: url}, got
 }
 
 func callOf(tool string, args any) string {
@@ -61,10 +37,10 @@ func callOf(tool string, args any) string {
 
 func bashOf(command string) string { return callOf("bash", map[string]any{"command": command}) }
 
-func session(t *testing.T, llm LLM) (*Session, string) {
+func session(t *testing.T, client llm.Client) (*Session, string) {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := NewSession(context.Background(), llm, Options{Dir: dir})
+	s, err := NewSession(context.Background(), client, Options{Dir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,34 +48,10 @@ func session(t *testing.T, llm LLM) (*Session, string) {
 	return s, dir
 }
 
-func TestBrokenResponsesAreRetried(t *testing.T) {
-	for name, reply := range map[string]string{
-		"only an error":     `{"error":{"code":502,"message":"overloaded"}}`,
-		"HTML":              `<html>Bad gateway</html>`,
-		"nothing":           ``,
-		"no choices":        `{"choices":[]}`,
-		"timeout":           `408|slow`,
-		"error, but stop":   `{"choices":[{"finish_reason":"stop","error":{"code":502},"message":{"content":"ha"}}]}`,
-		"error, no details": `{"choices":[{"finish_reason":"error","message":{"content":"ha"}}]}`,
-	} {
-		llm, got := model(t, reply)
-		if out, err := llm.complete(context.Background(), nil, nil); err != nil || *out.Choices[0].Message.Content != "done" || len(*got) != 2 {
-			t.Errorf("%s: %d requests, err %v", name, len(*got), err)
-		}
-	}
-	// A null error is none, and a reply agenth cannot read costs tokens each time.
-	for name, reply := range map[string]string{"null error": `{"choices":[{"error":null,"message":{"content":"done"}}]}`, "odd shape": `{"choices":[{"message":{"content":[1]}}]}`} {
-		llm, got := model(t, reply)
-		if _, err := llm.complete(context.Background(), nil, nil); len(*got) != 1 {
-			t.Errorf("%s: %d requests, err %v", name, len(*got), err)
-		}
-	}
-}
-
 func TestTokensOfFailedTriesCount(t *testing.T) {
 	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
-	llm, _ := model(t, failed, failed, strings.Replace(failed, "error", "stop", 1), `{"choices":[{"message":{"content":"ok"}}]}`)
-	s, _ := session(t, llm)
+	client, _ := model(t, failed, failed, strings.Replace(failed, "error", "stop", 1), `{"choices":[{"message":{"content":"ok"}}]}`)
+	s, _ := session(t, client)
 	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || s.Tokens != 15 || s.InputTokens != 9 || s.OutputTokens != 6 {
 		t.Errorf("tokens %d = %d + %d, err %v", s.Tokens, s.InputTokens, s.OutputTokens, err)
 	}
@@ -110,7 +62,7 @@ func TestTooLongHistoryShrinks(t *testing.T) {
 	const limit = 20_000
 	n, refused := 0, 0
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch body := must(readAll(r)); {
+		switch body, _ := io.ReadAll(r.Body); {
 		case len(body) > limit:
 			refused++
 			http.Error(w, `{"error":{"message":"This model's maximum context length is 8192 tokens."}}`, http.StatusBadRequest)
@@ -124,7 +76,7 @@ func TestTooLongHistoryShrinks(t *testing.T) {
 	defer web.Close()
 	for _, tokens := range []int{100_000, 5_000} { // a wrong and a right setting
 		n, refused = 0, 0
-		s, _ := session(t, LLM{BaseURL: web.URL, ContextTokens: tokens})
+		s, _ := session(t, llm.Client{BaseURL: web.URL, ContextTokens: tokens})
 		for range 2 {
 			if out, err := s.Run(context.Background(), "x", Observer{}); err != nil || out != "done" {
 				t.Fatalf("%d: %q, %v", tokens, out, err)
@@ -139,8 +91,8 @@ func TestTooLongHistoryShrinks(t *testing.T) {
 	}
 	// What cannot shrink fails instead of asking forever.
 	refused = 0
-	s, _ := session(t, LLM{BaseURL: web.URL})
-	if _, err := s.Run(context.Background(), strings.Repeat("x", limit), Observer{}); !errors.Is(err, errTooLong) || refused != 1 {
+	s, _ := session(t, llm.Client{BaseURL: web.URL})
+	if _, err := s.Run(context.Background(), strings.Repeat("x", limit), Observer{}); !errors.Is(err, llm.ErrTooLong) || refused != 1 {
 		t.Errorf("err %v, %d requests", err, refused)
 	}
 }
@@ -150,18 +102,18 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	for i := range 40 {
 		alternating = append(alternating, bashOf([]string{"echo tests ok 0.00$((RANDOM % 10))s", "true", "echo end"}[i%3]))
 	}
-	llm, got := model(t, alternating...)
-	s, _ := session(t, llm)
+	client, got := model(t, alternating...)
+	s, _ := session(t, client)
 	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 13 {
 		t.Errorf("err %v after %d requests", err, len(*got))
 	} else if n := strings.Count((*got)[12], "You are repeating"); n != 1 {
 		t.Errorf("warned %d times", n)
 	}
-	llm, got = model(t, alternating...)
-	llm.RunTokens = 250
-	s, _ = session(t, llm)
+	client, got = model(t, alternating...)
+	client.RunTokens = 250
+	s, _ = session(t, client)
 	for i := range 2 { // each run has its own budget
-		if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 3*(i+1) {
+		if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 3*(i+1) {
 			t.Errorf("run %d: err %v after %d requests", i, err, len(*got))
 		}
 	}
@@ -169,10 +121,10 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 
 func TestBudgetStopsRetries(t *testing.T) {
 	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":100}}`
-	llm, got := model(t, failed, failed, failed)
-	llm.RunTokens = 150
-	s, _ := session(t, llm)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 2 || s.Tokens != 200 {
+	client, got := model(t, failed, failed, failed)
+	client.RunTokens = 150
+	s, _ := session(t, client)
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 2 || s.Tokens != 200 {
 		t.Errorf("err %v after %d requests and %d tokens", err, len(*got), s.Tokens)
 	}
 }
@@ -180,10 +132,10 @@ func TestBudgetStopsRetries(t *testing.T) {
 // A retry with a shorter history counts what the failed tries before it used.
 func TestBudgetCountsTriesBeforeAShrink(t *testing.T) {
 	broken := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":40}}`
-	llm, got := model(t, bashOf("seq 9999"), broken, "413|too long", broken, broken)
-	llm.RunTokens = 150
-	s, _ := session(t, llm)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRunTokens) || len(*got) != 4 {
+	client, got := model(t, bashOf("seq 9999"), broken, "413|too long", broken, broken)
+	client.RunTokens = 150
+	s, _ := session(t, client)
+	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 4 {
 		t.Errorf("err %v after %d requests and %d tokens", err, len(*got), s.Tokens)
 	}
 }
@@ -214,8 +166,8 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 		"waiting with one call": slices.Repeat(polls[:1], 6),
 		"waiting for a file":    append(slices.Repeat([]string{bashOf("sleep 0.01; cat result")}, 4), bashOf("true")),
 	} {
-		llm, _ := model(t, calls...)
-		s, _ := session(t, llm)
+		client, _ := model(t, calls...)
+		s, _ := session(t, client)
 		if out, err := s.Run(context.Background(), "x", Observer{}); err != nil || out != "done" {
 			t.Errorf("%s: %q, %v", name, out, err)
 		}
@@ -225,11 +177,11 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 func TestRefusedCallsAreShown(t *testing.T) {
 	bad := strings.Replace(callOf("bash", 1), `"arguments":"1"`, `"arguments":"{\"command\": \"ec"`, 1)
 	cut := strings.Replace(callOf("write_file", map[string]any{"path": "f", "content": "ha"}), `}],"usage"`, `,"finish_reason":"length"}],"usage"`, 1)
-	llm, _ := model(t, bad, callOf("nope", map[string]any{}), cut)
-	s, dir := session(t, llm)
+	client, _ := model(t, bad, callOf("nope", map[string]any{}), cut)
+	s, dir := session(t, client)
 	var seen []string
 	_, err := s.Run(context.Background(), "x", Observer{
-		ToolStart: func(_ string, tool Tool, args json.RawMessage) {
+		ToolStart: func(_ string, tool tools.Tool, args json.RawMessage) {
 			if !json.Valid(args) {
 				t.Errorf("%s shown with invalid JSON %s", tool.Name, args)
 			}
@@ -248,8 +200,8 @@ func TestRefusedCallsAreShown(t *testing.T) {
 
 func TestRefusalLeavesANote(t *testing.T) {
 	filtered := `{"choices":[{"finish_reason":"content_filter","message":{"content":"no"}}]}`
-	llm, got := model(t, callOf("write_file", map[string]any{"path": "f", "content": "x"}), filtered, filtered)
-	s, _ := session(t, llm)
+	client, got := model(t, callOf("write_file", map[string]any{"path": "f", "content": "x"}), filtered, filtered)
+	s, _ := session(t, client)
 	for i, noted := range []bool{false, true, true, false} { // the third follows a refusal of the second
 		_, err := s.Run(context.Background(), fmt.Sprint("prompt ", i), Observer{})
 		last := (*got)[len(*got)-1]
@@ -265,8 +217,8 @@ func TestRefusalLeavesANote(t *testing.T) {
 func TestOddCalls(t *testing.T) {
 	object := strings.Replace(bashOf("x"), `"{\"command\":\"x\"}"`, `{"command":"echo from an object"}`, 1)
 	noID := strings.Replace(bashOf("echo no id"), `"id":"c1",`, "", 1)
-	llm, got := model(t, object, noID)
-	s, _ := session(t, llm)
+	client, got := model(t, object, noID)
+	s, _ := session(t, client)
 	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil {
 		t.Fatal(err)
 	}
@@ -280,73 +232,11 @@ func TestOddCalls(t *testing.T) {
 	}
 }
 
-func TestToolArguments(t *testing.T) {
-	left := &groups{}
-	run := func(args string) (string, error) {
-		return runBash(context.Background(), t.TempDir(), nil, left, []byte(args))
-	}
-	for _, args := range []string{`{}`, `null`, `{"cmd":"ls"}`, `{"command":"ls","timeout_seconds":"soon"}`} {
-		if _, err := run(args); !errors.Is(err, errBadArgs) {
-			t.Errorf("%s: err %v", args, err)
-		}
-	}
-	for _, seconds := range []string{`"1"`, `1.0`, `0.5`} {
-		if _, err := run(`{"command":"sleep 5","timeout_seconds":` + seconds + `}`); err == nil || !strings.Contains(err.Error(), "killed after") {
-			t.Errorf("%s: err %v", seconds, err)
-		}
-	}
-	// Only a command that ran can leave the work unverified.
-	llm, got := model(t, callOf("bash", map[string]any{}))
-	s, dir := session(t, llm)
-	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || len(*got) != 2 {
-		t.Errorf("err %v, %d requests", err, len(*got))
-	}
-	_ = os.WriteFile(filepath.Join(dir, "f"), []byte("one"), 0o600)
-	if _, err := editFile(s.root, dir, []byte(`{"path":"f","old":"one","new":"one"}`)); err == nil {
-		t.Error("an edit that changes nothing succeeded")
-	}
-}
-
 func TestCutThinkingIsNoAnswer(t *testing.T) {
-	llm, _ := model(t, `{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"maybe"}}]}`)
-	s, _ := session(t, llm)
+	client, _ := model(t, `{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"maybe"}}]}`)
+	s, _ := session(t, client)
 	if out, err := s.Run(context.Background(), "x", Observer{}); out != "" || !errors.Is(err, ErrMaxTokens) {
 		t.Errorf("%q, %v", out, err)
-	}
-}
-
-func TestPipesDoNotHideFailures(t *testing.T) {
-	for command, failed := range map[string]bool{
-		"false | tail -5":                                    true,
-		"(echo a; exit 3) 2>&1 |& cat":                       true,
-		"set -eu; true && false | tee out":                   true,
-		"echo x | tail nope":                                 true,
-		"! true | tail":                                      true,
-		"! false | tail":                                     true,  // "!" turns the status of tail
-		"yes | head -1":                                      false, // stopped by head
-		"true | tail":                                        false,
-		"false | tail; echo ok":                              false,
-		"false | tail || true":                               false,
-		"grep nope /dev/null | wc -l":                        false,
-		"cat <<E\nfalse | tail\nE":                           false,
-		"echo 'a | tail \\'":                                 false,
-		"exit 0; false | tail":                               false,
-		"for i in 1; do echo a | tail; done":                 false,
-		"! grep -q '| tail' /dev/null":                       false, // not a pipe
-		"! grep -q \"| tail 'x'\" /dev/null":                 false,
-		"if grep -q '| tail' /dev/null; then echo found; fi": false,
-		"if false | tail | grep x | head; then :; fi":        false,
-		"if ! false | tail; then echo a; fi":                 false,
-		"! grep -q '| tail'\"'\" /dev/null":                  false,
-		"# don't\nfalse | tail":                              true,
-		"cat <<E\ndon't\nE\nfalse | tail":                    true,
-		"echo \"it's\"; false | tail":                        true,
-		"false | tee 'my out';\n":                            true,
-	} {
-		raw, _ := json.Marshal(map[string]string{"command": command})
-		if out, err := runBash(context.Background(), t.TempDir(), nil, &groups{}, raw); (err != nil) != failed {
-			t.Errorf("%s: %q, %v", command, out, err)
-		}
 	}
 }
 
@@ -362,9 +252,11 @@ func TestWaits(t *testing.T) {
 	}
 }
 
-func TestContentParts(t *testing.T) {
-	var m message
-	if err := json.Unmarshal([]byte(`{"content":["a",{"type":"thinking","thinking":[{"type":"text","text":"b"}]},{"type":"thinking","thinking":"c"},{"type":"text","text":"d"}]}`), &m); err != nil || *m.Content != "ad" || m.thinking != "bc" {
-		t.Errorf("%v, %+v", err, m)
+// Only a command that ran can leave the work unverified.
+func TestBadArgumentsRunNoCommand(t *testing.T) {
+	client, got := model(t, callOf("bash", map[string]any{}))
+	s, _ := session(t, client)
+	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || len(*got) != 2 {
+		t.Errorf("err %v, %d requests", err, len(*got))
 	}
 }

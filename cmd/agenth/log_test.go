@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"agenth/internal/agent"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
 func TestRunLogHidesKeysAndKeepsTheEnd(t *testing.T) {
@@ -16,7 +16,7 @@ func TestRunLogHidesKeysAndKeepsTheEnd(t *testing.T) {
 	log := runLog("my-own-key", func(format string, args ...any) { got = append(got, fmt.Sprintf(format, args...)) })
 	secrets := []string{"my-own-key", "sk-proj-abcdefghij0123456789", "ghp_abcdefghij0123456789ABCD", "AKIAABCDEFGHIJKLMNOP",
 		"xoxb-1234567890-abcdef", "Bearer abcdef0123456789abcdef", "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"}
-	log.ToolStart("1", agent.Tool{Title: "bash"}, []byte("{\"command\":\n\"echo sk-proj-abcdefghij0123456789 "+strings.Repeat("x", 400)+"\"}"))
+	log.ToolStart("1", tools.Tool{Title: "bash"}, []byte("{\"command\":\n\"echo sk-proj-abcdefghij0123456789 "+strings.Repeat("x", 400)+"\"}"))
 	log.ToolEnd("1", strings.Repeat("y", 400)+strings.Join(secrets, "\n")+"\nFAIL \x1b[31m task-list-of-things-to-do", true)
 	all := strings.Join(got, "\n")
 	for _, s := range append(secrets, "MIIabc", "\x1b") {
@@ -41,7 +41,7 @@ func TestRunLogHidesEscapedKeys(t *testing.T) {
 		`"{\"a\":\"\\nsk-abcdefghij0123456789"`:              `"{\"a\":\"[key]"`, // a cut call, shown as text
 		`"{\"a\":\"\\u003csk-abcdefghij0123456789"`:          `"{\"a\":\"[key]"`,
 	} {
-		if log.ToolStart("1", agent.Tool{Title: "t"}, []byte(args)); got != "t "+want {
+		if log.ToolStart("1", tools.Tool{Title: "t"}, []byte(args)); got != "t "+want {
 			t.Errorf("%s: %s", args, got)
 		}
 	}

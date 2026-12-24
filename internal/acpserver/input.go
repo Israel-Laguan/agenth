@@ -1,4 +1,4 @@
-package agent
+package acpserver
 
 import (
 	"bufio"
@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"sync/atomic"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -46,6 +47,9 @@ func (a *acpAgent) readInput(in io.Reader, sdk *io.PipeWriter, out io.Writer) {
 			refuse(out, line, -32600, tooLongLine)
 		case len(bytes.TrimSpace(line)) > 0:
 			if line = a.accept(line, out); line != nil {
+				if isRequest(line) {
+					a.unanswered.Add(1)
+				}
 				if _, err := sdk.Write(append(bytes.TrimSpace(line), '\n')); err != nil {
 					return
 				}
@@ -56,6 +60,33 @@ func (a *acpAgent) readInput(in io.Reader, sdk *io.PipeWriter, out io.Writer) {
 			return
 		}
 	}
+}
+
+// isRequest reports whether the SDK will answer line.
+func isRequest(line []byte) bool {
+	var msg struct {
+		ID     *json.RawMessage `json:"id"`
+		Method string           `json:"method"`
+	}
+	return json.Unmarshal(line, &msg) == nil && msg.ID != nil && msg.Method != ""
+}
+
+// countAnswers takes each answer the SDK has written off left. The SDK writes
+// one message at a time, and only an answer has no method.
+type countAnswers struct {
+	io.Writer
+	left *atomic.Int64
+}
+
+func (c countAnswers) Write(line []byte) (int, error) {
+	n, err := c.Writer.Write(line)
+	var msg struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(line, &msg) == nil && msg.Method == "" {
+		c.left.Add(-1)
+	}
+	return n, err
 }
 
 // readLine returns only the start of a line that is too long.

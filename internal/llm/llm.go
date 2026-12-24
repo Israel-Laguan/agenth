@@ -1,4 +1,5 @@
-package agent
+// Package llm asks an OpenAI-compatible model API, and tries again where that can help.
+package llm
 
 import (
 	"bytes"
@@ -15,8 +16,8 @@ import (
 	"time"
 )
 
-// LLM calls an OpenAI-compatible chat completions endpoint.
-type LLM struct {
+// Client calls an OpenAI-compatible chat completions endpoint.
+type Client struct {
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -27,26 +28,27 @@ type LLM struct {
 	// Params are more fields for the request body.
 	Params map[string]json.RawMessage
 
-	retry func(string) // hears why a request is made again
+	Retry func(string) // hears why a request is made again
 }
 
-type message struct {
+// Message is one entry of the history.
+type Message struct {
 	Role       string     `json:"role"`
 	Content    *string    `json:"content"`
-	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	// Thinking goes back as it came: some APIs refuse a tool's result without it.
 	Reasoning        *string          `json:"reasoning,omitempty"`
 	ReasoningContent *string          `json:"reasoning_content,omitempty"`
 	ReasoningDetails *json.RawMessage `json:"reasoning_details,omitempty"`
 
-	parts    json.RawMessage // content that came as a list, such as Mistral's thinking and text
-	thinking string          // from parts
+	Parts    json.RawMessage `json:"-"` // content that came as a list, such as Mistral's thinking and text
+	Thinking string          `json:"-"` // from Parts
 }
 
-type plainMessage message // without the methods below
+type plainMessage Message // without the methods below
 
-func (m *message) UnmarshalJSON(data []byte) error {
+func (m *Message) UnmarshalJSON(data []byte) error {
 	in := struct {
 		*plainMessage
 		Content json.RawMessage `json:"content"`
@@ -73,13 +75,13 @@ func (m *message) UnmarshalJSON(data []byte) error {
 		if json.Unmarshal(p.Thinking, &inner) != nil {
 			var s string
 			_ = json.Unmarshal(p.Thinking, &s)
-			m.thinking += s
+			m.Thinking += s
 		}
 		for _, t := range inner {
-			m.thinking += t.Text
+			m.Thinking += t.Text
 		}
 	}
-	m.Content, m.parts = &text, in.Content
+	m.Content, m.Parts = &text, in.Content
 	return nil
 }
 
@@ -99,17 +101,18 @@ func (p *part) UnmarshalJSON(data []byte) error {
 }
 
 // MarshalJSON sends a list back as it came.
-func (m message) MarshalJSON() ([]byte, error) {
-	if m.parts == nil {
+func (m Message) MarshalJSON() ([]byte, error) {
+	if m.Parts == nil {
 		return json.Marshal(plainMessage(m))
 	}
 	return json.Marshal(struct {
 		plainMessage
 		Content json.RawMessage `json:"content"`
-	}{plainMessage(m), m.parts})
+	}{plainMessage(m), m.Parts})
 }
 
-type toolCall struct {
+// ToolCall is a call the model asks for.
+type ToolCall struct {
 	ID       string `json:"id"`
 	Type     string `json:"type"`
 	Function struct {
@@ -130,67 +133,75 @@ func (a *arguments) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, (*string)(a))
 }
 
-type choice struct {
-	Message            message         `json:"message"`
+// Choice is a reply, with the reason it ended.
+type Choice struct {
+	Message            Message         `json:"message"`
 	FinishReason       string          `json:"finish_reason"`
 	NativeFinishReason string          `json:"native_finish_reason"` // OpenRouter's, from the provider
 	Error              json.RawMessage `json:"error"`                // OpenRouter's, when the provider failed midway
 }
 
-// cut reports whether the API says it cut the reply. Mistral says
+// Cut reports whether the API says it cut the reply. Mistral says
 // "model_length" when the context is full.
-func (c choice) cut() bool {
+func (c Choice) Cut() bool {
 	return c.FinishReason == "length" || c.FinishReason == "model_length" || c.NativeFinishReason == "length"
 }
 
-type usage struct {
+// Usage is what a request cost.
+type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
 }
 
-type completion struct {
-	Choices []choice `json:"choices"`
-	Usage   usage    `json:"usage"`
-	failed  usage    // of the tries before this one
+// Completion is the answer to one request.
+type Completion struct {
+	Choices []Choice `json:"choices"`
+	Usage   Usage    `json:"usage"`
+	Failed  Usage    `json:"-"` // of the tries before this one
 }
 
-// errTooLong means the history does not fit the model's context.
-var errTooLong = errors.New("the history is too long for the model")
+// ErrTooLong means the history does not fit the model's context.
+var ErrTooLong = errors.New("the history is too long for the model")
+
+// ErrRunTokens means the run used up Client.RunTokens.
+var ErrRunTokens = errors.New("stopped: the run used up its token budget")
 
 // tooLong matches how OpenAI, Mistral, Anthropic, llama.cpp and others say that.
 var tooLong = regexp.MustCompile(`(?i)context.?(length|window|size)|(prompt|input|request) is too (long|large)|too large for model`)
 
 const (
 	llmAttempts = 4
-	// Waits double from retryDelay, so these cover limits that reset each minute.
+	// Waits double from RetryDelay, so these cover limits that reset each minute.
 	rateLimitAttempts = 7
 	// A longer Retry-After is a spent quota rather than a burst: fail at once.
 	maxRetryAfter = 5 * time.Minute
 )
 
 var (
-	llmClient  = &http.Client{Timeout: 10 * time.Minute}
-	retryDelay = time.Second
+	llmClient = &http.Client{Timeout: 10 * time.Minute}
+	// RetryDelay is the first wait before a request is made again. Changed in tests.
+	RetryDelay = time.Second
 )
 
-func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (completion, error) {
+// Complete asks for the next message. tools are definitions as the API wants them.
+func (l Client) Complete(ctx context.Context, messages []Message, tools []any) (Completion, error) {
 	req := map[string]any{"model": l.Model, "messages": messages}
 	for k, v := range l.Params {
 		req[k] = v
 	}
 	if len(tools) > 0 {
-		req["tools"] = toolDefs(tools)
+		req["tools"] = tools
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return completion{}, err
+		return Completion{}, err
 	}
-	var failed usage
+	var failed Usage
 	tries := map[int]int{} // by limit, so a wait for a rate limit does not use up the tries of a broken reply
 	for {
 		out, attempts, wait, err := l.post(ctx, body)
-		out.failed = failed
+		out.Failed = failed
 		tries[attempts]++
 		if err == nil || tries[attempts] >= attempts || ctx.Err() != nil {
 			return out, err
@@ -202,12 +213,12 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 		failed.CompletionTokens += out.Usage.CompletionTokens
 		failed.TotalTokens += out.Usage.TotalTokens
 		if l.RunTokens > 0 && failed.TotalTokens >= l.RunTokens {
-			return completion{failed: failed}, ErrRunTokens
+			return Completion{Failed: failed}, ErrRunTokens
 		}
-		wait = max(wait, retryDelay<<(tries[attempts]-1))
-		if l.retry != nil {
+		wait = max(wait, RetryDelay<<(tries[attempts]-1))
+		if l.Retry != nil {
 			reason := err.Error()
-			l.retry(fmt.Sprintf("%s; trying again in %s", reason[:min(len(reason), 200)], wait.Round(time.Second)))
+			l.Retry(fmt.Sprintf("%s; trying again in %s", reason[:min(len(reason), 200)], wait.Round(time.Second)))
 		}
 		select {
 		case <-ctx.Done():
@@ -217,10 +228,10 @@ func (l LLM) complete(ctx context.Context, messages []message, tools []Tool) (co
 	}
 }
 
-// cut reports whether a reply with tool calls was cut at its token limit. Some
+// Cut reports whether a reply with tool calls was cut at its token limit. Some
 // APIs then still say "tool_calls", and even close the JSON of half a call.
-func (l LLM) cut(out completion) bool {
-	if out.Choices[0].cut() {
+func (l Client) Cut(out Completion) bool {
+	if out.Choices[0].Cut() {
 		return true
 	}
 	for _, name := range []string{"max_tokens", "max_completion_tokens"} {
@@ -230,16 +241,6 @@ func (l LLM) cut(out completion) bool {
 		}
 	}
 	return false
-}
-
-func toolDefs(tools []Tool) []any {
-	defs := make([]any, len(tools))
-	for i, t := range tools {
-		defs[i] = map[string]any{"type": "function", "function": map[string]any{
-			"name": t.Name, "description": t.Description, "parameters": t.Schema,
-		}}
-	}
-	return defs
 }
 
 // retryAfter reads a Retry-After header, in seconds or as a date; 0 if there is none.
@@ -293,7 +294,7 @@ func errorText(body json.RawMessage) string {
 
 // post sends one request. After a failure, attempts is how many tries in all
 // that kind of failure is worth, and wait is how long the API asked us to wait.
-func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts int, wait time.Duration, err error) {
+func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts int, wait time.Duration, err error) {
 	url := strings.TrimRight(l.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -322,7 +323,7 @@ func (l LLM) post(ctx context.Context, body []byte) (out completion, attempts in
 		}
 		err := fmt.Errorf("model API: %s: %s", resp.Status, strings.TrimPrefix(reason, strconv.Itoa(resp.StatusCode)+": "))
 		if resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusBadRequest && tooLong.Match(data) {
-			err = fmt.Errorf("%w: %w", errTooLong, err)
+			err = fmt.Errorf("%w: %w", ErrTooLong, err)
 		}
 		return out, attempts, retryAfter(resp.Header), err
 	}

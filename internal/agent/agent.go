@@ -1,5 +1,5 @@
 // Package agent is a minimal tool-calling agent: a chat loop over an
-// OpenAI-compatible model, a few built-in tools, and MCP servers.
+// OpenAI-compatible model that calls tools until the task is done.
 package agent
 
 import (
@@ -16,6 +16,9 @@ import (
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/Israel-Laguan/agenth/internal/llm"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
 const (
@@ -45,8 +48,6 @@ var (
 	ErrStuck = fmt.Errorf("stopped: the same tool calls gave the same results %d times in a row", maxSame)
 	// ErrRepeating means the model kept going back to calls it had made before.
 	ErrRepeating = errors.New("stopped: the model kept repeating earlier tool calls that gave the same results")
-	// ErrRunTokens means the run used up LLM.RunTokens.
-	ErrRunTokens = errors.New("stopped: the run used up its token budget")
 	// ErrFailing means the model kept making calls that failed.
 	ErrFailing = fmt.Errorf("stopped: every tool call failed for %d turns in a row", failuresToStop)
 	// ErrNoAnswer means the model stopped without saying anything, even when asked again.
@@ -60,9 +61,6 @@ var (
 	// ErrRefused means the API's content filter stopped the reply. The session forgets the prompt.
 	ErrRefused = errors.New("the model API's content filter stopped the reply")
 )
-
-// Version is set by the release build.
-var Version = "dev"
 
 const systemPrompt = `You are an autonomous agent working in the directory %s.
 Complete the user's task with the tools you have, and check your work.
@@ -100,20 +98,7 @@ var waits = regexp.MustCompile(`sleep[\s(]+["'\\]*(\.?\d|\$)`)
 var tests = regexp.MustCompile(`(?i)test|jest|spec|check`)
 var duration = regexp.MustCompile(`\d+(\.\d+)?(ms|s)\b`)
 
-var (
-	errNotAllowed = errors.New("permission denied")
-	errBadArgs    = errors.New("bad arguments") // no command ran
-)
-
-// Tool is one function the model can call.
-type Tool struct {
-	Name        string
-	Title       string // the name to show, with an MCP tool's own spelling
-	Description string
-	Schema      any
-	Kind        acp.ToolKind
-	Run         func(ctx context.Context, args json.RawMessage) (string, error)
-}
+var errNotAllowed = errors.New("permission denied")
 
 // Observer follows a run. The zero value ignores everything and allows every tool.
 type Observer struct {
@@ -122,10 +107,10 @@ type Observer struct {
 	Retry   func(string) // the model API failed and is asked again
 	// Asked follows each request to the model, failed or not, with its retries.
 	Asked     func(took time.Duration, inputTokens, outputTokens int)
-	ToolStart func(id string, t Tool, args json.RawMessage)
+	ToolStart func(id string, t tools.Tool, args json.RawMessage)
 	ToolRun   func(id string) // it was allowed
 	ToolEnd   func(id, output string, failed bool)
-	Allow     func(ctx context.Context, id string, t Tool, args json.RawMessage) (bool, error)
+	Allow     func(ctx context.Context, id string, t tools.Tool, args json.RawMessage) (bool, error)
 }
 
 // Session is one conversation in one directory. It is not safe for concurrent runs.
@@ -133,13 +118,12 @@ type Session struct {
 	Turns, Tokens             int
 	InputTokens, OutputTokens int
 
-	llm        LLM
+	client     llm.Client
 	root       *os.Root
-	tools      []Tool
-	messages   []message
+	tools      *tools.Set
+	messages   []llm.Message
 	bashFailed bool // the last command that ran failed
 	forgot     bool // the last run was refused after it had used tools
-	closers    []func() error
 
 	requireChange bool
 }
@@ -148,15 +132,17 @@ type Session struct {
 type Options struct {
 	Dir     string
 	Servers []acp.McpServer
-	Sandbox bool // run bash in bubblewrap
-	Net     bool // give the sandbox network access
+	Sandbox bool   // run bash in bubblewrap
+	Net     bool   // give the sandbox network access
+	KeyFile string // holds API keys, so the sandbox hides it; required for it, but need not exist
+	Version string // of agenth, for the MCP servers
 
 	Attended      bool // a parent drives the session and may offer a way to ask questions
 	RequireChange bool // a run that changes no file in Dir fails with ErrNoChange
 }
 
 // NewSession opens the directory and connects the MCP servers. The caller must Close it.
-func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
+func NewSession(ctx context.Context, client llm.Client, opts Options) (*Session, error) {
 	dir, err := filepath.Abs(opts.Dir)
 	if err != nil {
 		return nil, err
@@ -175,58 +161,37 @@ func NewSession(ctx context.Context, llm LLM, opts Options) (*Session, error) {
 		alone = ""
 	}
 	system := fmt.Sprintf(systemPrompt, dir, alone)
-	switch text, err := readText(root, "AGENTS.md"); {
+	switch text, err := tools.ReadText(root, "AGENTS.md"); {
 	case err == nil:
 		system += "\n\nInstructions from the project's AGENTS.md:\n\n" + text
 	case !errors.Is(err, os.ErrNotExist):
 		_ = root.Close()
 		return nil, fmt.Errorf("AGENTS.md: %w", err)
 	}
-	var box *sandbox
-	if opts.Sandbox {
-		if box, err = newSandbox(ctx, dir, opts.Net); err != nil {
-			_ = root.Close()
-			return nil, err
-		}
-	}
-	mark, reapAll, err := startReaper()
+	set, err := tools.New(ctx, root, dir, tools.Options{
+		Servers: opts.Servers, Version: opts.Version, Sandbox: opts.Sandbox, Net: opts.Net, KeyFile: opts.KeyFile,
+	})
 	if err != nil {
 		_ = root.Close()
-		if box != nil {
-			_ = box.close()
-		}
 		return nil, err
 	}
-	left := &groups{mark: mark}
-	s := &Session{
-		llm:      llm,
+	return &Session{
+		client:   client,
 		root:     root,
-		tools:    builtinTools(root, dir, box, left),
-		messages: []message{{Role: "system", Content: &system}},
-		closers:  []func() error{root.Close, reapAll, left.kill},
+		tools:    set,
+		messages: []llm.Message{{Role: "system", Content: &system}},
 
 		requireChange: opts.RequireChange,
-	}
-	if box != nil {
-		s.closers = append(s.closers, box.close)
-	}
-	for _, server := range opts.Servers {
-		if err := s.addMCP(ctx, dir, mark, server); err != nil {
-			_ = s.Close()
-			return nil, err
-		}
-	}
-	return s, nil
+	}, nil
 }
 
 // Close stops the MCP servers and what commands left running, and removes the sandbox.
 func (s *Session) Close() error {
-	var errs []error
-	for _, c := range slices.Backward(s.closers) { // MCP servers get to end by themselves
-		errs = append(errs, c())
-	}
-	return errors.Join(errs...)
+	return errors.Join(s.tools.Close(), s.root.Close())
 }
+
+// Forgot reports whether the last run was refused after it had used tools.
+func (s *Session) Forgot() bool { return s.forgot }
 
 // Run works on prompt until the model stops calling tools, and returns its last reply.
 // The reply can come with an error that says why the work does not count as done.
@@ -236,7 +201,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 	if s.forgot = false; forgot {
 		prompt = forgotten + prompt
 	}
-	s.messages = append(s.messages, message{Role: "user", Content: &prompt})
+	s.messages = append(s.messages, llm.Message{Role: "user", Content: &prompt})
 	var last string // the previous turn's calls and results
 	same := 1
 	seen := map[string]bool{} // turns so far, as in last
@@ -247,20 +212,20 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 	s.bashFailed = false
 	before := ""
 	if s.requireChange {
-		before = fingerprint(s.root)
+		before = tools.Fingerprint(s.root)
 	}
 	for range maxTurns {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if s.llm.RunTokens > 0 && s.Tokens-startTokens >= s.llm.RunTokens {
-			return "", ErrRunTokens
+		if s.client.RunTokens > 0 && s.Tokens-startTokens >= s.client.RunTokens {
+			return "", llm.ErrRunTokens
 		}
-		if s.shrink(s.llm.ContextTokens * bytesPerToken) {
+		if s.shrink(s.client.ContextTokens * bytesPerToken) {
 			clear(seen) // the model may need the removed results again
 		}
 		out, err := s.complete(ctx, obs, s.Tokens-startTokens)
-		for errors.Is(err, errTooLong) && s.shrink(s.size()/2) {
+		for errors.Is(err, llm.ErrTooLong) && s.shrink(s.size()/2) {
 			clear(seen)
 			out, err = s.complete(ctx, obs, s.Tokens-startTokens)
 		}
@@ -286,22 +251,22 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			}
 		}
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
-			reply.parts = nil // without text they are only thinking
-			if !out.Choices[0].cut() {
+			reply.Parts = nil // without text they are only thinking
+			if !out.Choices[0].Cut() {
 				// Some servers put the whole answer here, such as vLLM with the wrong
 				// reasoning parser. In a content list the answer has a part of its own,
-				// so thinking alone there (reply.thinking) is no answer.
+				// so thinking alone there (reply.Thinking) is no answer.
 				text, thought = thought, ""
 			}
 		}
-		if thought += reply.thinking; strings.TrimSpace(thought) != "" && obs.Thought != nil {
+		if thought += reply.Thinking; strings.TrimSpace(thought) != "" && obs.Thought != nil {
 			obs.Thought(thought)
 		}
 		if text != "" && obs.Text != nil {
 			obs.Text(text)
 		}
 		if out.Choices[0].FinishReason == "content_filter" {
-			s.forgot = forgot || slices.ContainsFunc(s.messages[start:], func(m message) bool { return m.Role == "tool" })
+			s.forgot = forgot || slices.ContainsFunc(s.messages[start:], func(m llm.Message) bool { return m.Role == "tool" })
 			s.messages = s.messages[:start] // ACP asks for this, and the filter would stop it again
 			return text, ErrRefused
 		}
@@ -312,7 +277,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 				reply.Content = &stored
 			}
 			s.messages = append(s.messages, reply)
-			if out.Choices[0].cut() {
+			if out.Choices[0].Cut() {
 				return text, ErrMaxTokens
 			}
 			var reminder string
@@ -322,14 +287,14 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 				reminder, problem = emptyAnswer, ErrNoAnswer
 			case s.bashFailed:
 				reminder, problem = commandFailed, ErrCommandFailed
-			case s.requireChange && fingerprint(s.root) == before:
+			case s.requireChange && tools.Fingerprint(s.root) == before:
 				reminder, problem = nothingChanged, ErrNoChange
 			}
 			if problem == nil || reminded[problem] {
 				return text, problem
 			}
 			reminded[problem] = true
-			s.messages = append(s.messages, message{Role: "user", Content: &reminder})
+			s.messages = append(s.messages, llm.Message{Role: "user", Content: &reminder})
 			continue
 		}
 		s.messages = append(s.messages, reply)
@@ -337,7 +302,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		// history with unanswered calls, and the session may go on.
 		var turn, untimed strings.Builder // untimed, two runs of the same tests look the same
 		allFailed, waiting := true, false
-		cut := s.llm.cut(out)
+		cut := s.client.Cut(out)
 		for i, call := range reply.ToolCalls {
 			result, failed := s.call(ctx, call, cut, obs)
 			allFailed = allFailed && failed
@@ -345,7 +310,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			if !json.Valid([]byte(call.Function.Arguments)) {
 				reply.ToolCalls[i].Function.Arguments = "{}" // some APIs reject bad JSON in history
 			}
-			s.messages = append(s.messages, message{Role: "tool", ToolCallID: call.ID, Content: &result})
+			s.messages = append(s.messages, llm.Message{Role: "tool", ToolCallID: call.ID, Content: &result})
 			fmt.Fprintf(&turn, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
 			if call.Function.Name == "bash" && tests.MatchString(string(call.Function.Arguments)) {
 				result = duration.ReplaceAllString(result, "")
@@ -364,7 +329,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			key := untimed.String()
 			if seen[key] && !waiting {
 				before := files
-				if files = fingerprint(s.root); before != "" && files != before {
+				if files = tools.Fingerprint(s.root); before != "" && files != before {
 					clear(seen) // the same test run after an edit is not a repeat
 				}
 			}
@@ -401,15 +366,15 @@ func (s *Session) addToLastResult(note string) {
 
 // complete asks the model once, and counts the tokens of failed tries too.
 // used is what the run has used before.
-func (s *Session) complete(ctx context.Context, obs Observer, used int) (completion, error) {
-	llm := s.llm
-	if llm.RunTokens > 0 {
-		llm.RunTokens = max(llm.RunTokens-used, 1) // 0 would be no limit
+func (s *Session) complete(ctx context.Context, obs Observer, used int) (llm.Completion, error) {
+	client := s.client
+	if client.RunTokens > 0 {
+		client.RunTokens = max(client.RunTokens-used, 1) // 0 would be no limit
 	}
-	llm.retry = obs.Retry
+	client.Retry = obs.Retry
 	start, in, output := time.Now(), s.InputTokens, s.OutputTokens
-	out, err := llm.complete(ctx, s.messages, s.tools)
-	for _, u := range []usage{out.failed, out.Usage} {
+	out, err := client.Complete(ctx, s.messages, toolDefs(s.tools.List))
+	for _, u := range []llm.Usage{out.Failed, out.Usage} {
 		s.Tokens += u.TotalTokens
 		s.InputTokens += u.PromptTokens
 		s.OutputTokens += u.CompletionTokens
@@ -420,15 +385,15 @@ func (s *Session) complete(ctx context.Context, obs Observer, used int) (complet
 	return out, err
 }
 
-func (s *Session) call(ctx context.Context, call toolCall, cut bool, obs Observer) (result string, failed bool) {
+func (s *Session) call(ctx context.Context, call llm.ToolCall, cut bool, obs Observer) (result string, failed bool) {
 	args := json.RawMessage(call.Function.Arguments)
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
-	t := Tool{Name: call.Function.Name, Title: call.Function.Name, Kind: acp.ToolKindOther}
-	at := slices.IndexFunc(s.tools, func(have Tool) bool { return have.Name == t.Name })
+	t := tools.Tool{Name: call.Function.Name, Title: call.Function.Name, Kind: acp.ToolKindOther}
+	at := slices.IndexFunc(s.tools.List, func(have tools.Tool) bool { return have.Name == t.Name })
 	if at >= 0 {
-		t = s.tools[at]
+		t = s.tools.List[at]
 	}
 	refusal := ""
 	switch {
@@ -449,7 +414,7 @@ func (s *Session) call(ctx context.Context, call toolCall, cut bool, obs Observe
 		result, failed = refusal, true
 	} else {
 		out, err := runTool(ctx, call.ID, t, args, obs)
-		if t.Name == "bash" && !errors.Is(err, errNotAllowed) && !errors.Is(err, errBadArgs) {
+		if t.Name == "bash" && !errors.Is(err, errNotAllowed) && !errors.Is(err, tools.ErrBadArgs) {
 			s.bashFailed = err != nil
 		}
 		if err != nil {
@@ -463,7 +428,7 @@ func (s *Session) call(ctx context.Context, call toolCall, cut bool, obs Observe
 	return result, failed
 }
 
-func runTool(ctx context.Context, id string, t Tool, args json.RawMessage, obs Observer) (string, error) {
+func runTool(ctx context.Context, id string, t tools.Tool, args json.RawMessage, obs Observer) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

@@ -3,11 +3,14 @@ package agent
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/Israel-Laguan/agenth/internal/llm"
+	"github.com/Israel-Laguan/agenth/internal/tools"
 )
 
 // size is about how many bytes the next request has.
 func (s *Session) size() int {
-	size := jsonSize(toolDefs(s.tools))
+	size := jsonSize(toolDefs(s.tools.List))
 	for _, m := range s.messages {
 		size += jsonSize(m)
 	}
@@ -31,7 +34,7 @@ func (s *Session) shrink(limit int) (changed bool) {
 			latest = i
 		}
 	}
-	replace := func(m *message, text string) {
+	replace := func(m *llm.Message, text string) {
 		size -= jsonSize(m)
 		m.Content = &text
 		size += jsonSize(m)
@@ -50,7 +53,7 @@ func (s *Session) shrink(limit int) (changed bool) {
 	if size <= limit {
 		return changed
 	}
-	var results []*message
+	var results []*llm.Message
 	total := 0
 	for i := range s.messages[latest:] {
 		if m := &s.messages[latest+i]; m.Role == "tool" {
@@ -76,4 +79,15 @@ func (s *Session) shrink(limit int) (changed bool) {
 func jsonSize(v any) int {
 	data, _ := json.Marshal(v) // everything here was already sent as JSON
 	return len(data)
+}
+
+// toolDefs describes tools the way the model API wants them.
+func toolDefs(list []tools.Tool) []any {
+	defs := make([]any, len(list))
+	for i, t := range list {
+		defs[i] = map[string]any{"type": "function", "function": map[string]any{
+			"name": t.Name, "description": t.Description, "parameters": t.Schema,
+		}}
+	}
+	return defs
 }

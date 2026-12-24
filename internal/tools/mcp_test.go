@@ -1,4 +1,4 @@
-package agent
+package tools
 
 import (
 	"bytes"
@@ -24,7 +24,7 @@ func TestMCPServerThatCannotBeHeldIsRefused(t *testing.T) {
 	if err != nil {
 		t.Skip("needs bash")
 	}
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	t.Setenv("PATH", t.TempDir())
 	cmd := exec.Command(bash, "-c", "read -r _")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -56,7 +56,7 @@ func TestMCPServerKeepsItsNumberFromTheStart(t *testing.T) {
 		t.Error("the number is still held after the end")
 	}
 
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "sleep 60 >/dev/null 2>&1 & echo $! > pid; exit 1"}}
 	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Stdio: server}); err == nil {
 		t.Error("connected")
@@ -72,7 +72,7 @@ func TestMCPServerKeepsItsNumberFromTheStart(t *testing.T) {
 
 func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
 	needsProc(t)
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(500*time.Millisecond, cancel)
 	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "sleep 60 & echo $! > pid; wait"}}
@@ -91,7 +91,7 @@ func TestHangingMCPServerEndsWithItsChildren(t *testing.T) {
 // The call a server ends in says so and is not repeated. The next one works, also
 // after a server that ended between two calls.
 func TestMCPServerIsStartedAgain(t *testing.T) {
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	script := `echo start >> starts
 while read -r line; do
 	id=$(sed -n 's/.*"id":\([0-9]*\).*/\1/p' <<< "$line")
@@ -108,7 +108,7 @@ done`
 	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Stdio: &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", script}}}); err != nil {
 		t.Fatal(err)
 	}
-	run := s.tools[len(s.tools)-1].Run
+	run := s.List[len(s.List)-1].Run
 	for i, c := range []struct{ args, out string }{{`{"a":1}`, "hi\n"}, {`{"a":"die"}`, ""}, {`{"a":1}`, "hi\n"}, {`{"a":"later"}`, "bye\n"}, {`{"a":1}`, "hi\n"}} {
 		time.Sleep(100 * time.Millisecond) // for the end after "later" to be seen
 		if out, err := run(context.Background(), json.RawMessage(c.args)); out != c.out || (err == nil) != (c.out != "") {
@@ -142,11 +142,11 @@ func TestCallIsNotRepeatedAfterALostSession(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(web.Close) // after the session's own cleanup, as it waits for open streams
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: &acp.McpServerHttpInline{Name: "m", Url: web.URL}}); err != nil {
 		t.Fatal(err)
 	}
-	run := s.tools[len(s.tools)-1].Run
+	run := s.List[len(s.List)-1].Run
 	if out, err := run(context.Background(), json.RawMessage(`{}`)); err == nil || !strings.Contains(err.Error(), "not repeated") || calls != 1 {
 		t.Errorf("lost session: %q, %v, %d calls", out, err, calls)
 	}
@@ -163,7 +163,7 @@ func TestMCPHeadersDoNotFollowARedirect(t *testing.T) {
 	defer other.Close()
 	web := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
 	defer web.Close()
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	server := &acp.McpServerHttpInline{Name: "m", Url: web.URL, Headers: []acp.HttpHeader{{Name: "Authorization", Value: "key"}}}
 	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: server}); err == nil {
 		t.Error("the redirect was followed")
@@ -189,7 +189,7 @@ func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
 	}))
 	defer web.Close()
 	defer close(release)
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	if err := s.addMCP(context.Background(), dir, "", acp.McpServer{Http: &acp.McpServerHttpInline{Name: "m", Url: web.URL}}); err != nil {
 		t.Fatal(err)
 	}
@@ -212,11 +212,34 @@ func TestCloseDoesNotWaitForAHangingServer(t *testing.T) {
 
 // A server's own environment cannot take the session's mark away.
 func TestMCPServerKeepsTheMark(t *testing.T) {
-	s, dir := session(t, LLM{})
+	s, dir := newSet(t)
 	env := []acp.EnvVariable{{Name: "AGENTH_SESSION", Value: "other"}}
 	server := &acp.McpServerStdio{Name: "m", Command: "bash", Args: []string{"-c", "echo $AGENTH_SESSION > mark"}, Env: env}
 	_ = s.addMCP(context.Background(), dir, "AGENTH_SESSION=mine", acp.McpServer{Stdio: server})
 	if got, err := os.ReadFile(filepath.Join(dir, "mark")); string(got) != "mine\n" {
 		t.Errorf("mark %q, %v", got, err)
+	}
+}
+
+func TestMCPCallTimesOut(t *testing.T) {
+	defer func(d time.Duration) { mcpCallTimeout = d }(mcpCallTimeout)
+	mcpCallTimeout = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server := mcp.NewServer(&mcp.Implementation{Name: "slow", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "hang"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		<-ctx.Done() // ignores its own cancellation, as a stuck server would
+		return nil, nil, ctx.Err()
+	})
+	here, there := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, there, nil); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, here, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callMCP(ctx, conn, "hang", []byte("{}")); err == nil || !strings.Contains(err.Error(), "no answer after 100ms") {
+		t.Errorf("err %v", err)
 	}
 }

@@ -1,4 +1,4 @@
-package agent
+package tools
 
 import (
 	"context"
@@ -17,16 +17,11 @@ import (
 func TestBackgroundCommandsEndWithTheSession(t *testing.T) {
 	needsProc(t)
 	for _, command := range []string{"sleep 60 & echo $!", "sleep 60 >/dev/null 2>&1 & echo $!", "setsid sleep 60 & echo $!"} {
-		llm, _ := model(t, bashOf(command))
-		s, _ := session(t, llm)
-		out := ""
-		if _, err := s.Run(context.Background(), "x", Observer{ToolEnd: func(_, o string, failed bool) {
-			out = o
-			if failed {
-				t.Errorf("%s failed: %s", command, o)
-			}
-		}}); err != nil {
-			t.Fatal(err)
+		s, _ := newSet(t)
+		raw, _ := json.Marshal(map[string]string{"command": command})
+		out, err := s.List[0].Run(context.Background(), raw)
+		if err != nil {
+			t.Errorf("%s: %q, %v", command, out, err)
 		}
 		pid, _, _ := strings.Cut(out, "\n")
 		if alive(pid) != true || !strings.Contains(out, "until the session ends") && !strings.Contains(out, "when the session ends") {
