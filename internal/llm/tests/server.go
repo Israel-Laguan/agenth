@@ -1,5 +1,5 @@
-// Package llmtest is a model API for tests.
-package llmtest
+// Package tests has the tests of llm, and a model API for those of other packages.
+package tests
 
 import (
 	"fmt"
@@ -9,12 +9,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/Israel-Laguan/agenth/internal/llm"
 )
 
 // Serve answers with one body after another, then says "done". A body can start
-// with a status, as in "400|no". It returns the URL and the requests so far.
-func Serve(t *testing.T, replies ...string) (url string, requests *[]string) {
+// with a status, as in "400|no". It returns a client that retries without a wait, and the requests so far.
+func Serve(t *testing.T, replies ...string) (client llm.Client, requests *[]string) {
 	t.Helper()
+	old := llm.RetryDelay
+	llm.RetryDelay = time.Millisecond
+	t.Cleanup(func() { llm.RetryDelay = old })
 	var mu sync.Mutex
 	var got []string
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,5 +44,5 @@ func Serve(t *testing.T, replies ...string) (url string, requests *[]string) {
 		_, _ = w.Write([]byte(reply))
 	}))
 	t.Cleanup(web.Close)
-	return web.URL, &got
+	return llm.Client{BaseURL: web.URL}, &got
 }

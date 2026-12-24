@@ -38,6 +38,8 @@ type Set struct {
 	List    []Tool
 	version string
 	closers []func() error
+	root    *os.Root
+	files   map[string]fileState // at the last Fingerprint
 }
 
 // New makes the built-in tools for root, which is open at dir, and connects the
@@ -60,6 +62,7 @@ func New(ctx context.Context, root *os.Root, dir string, opts Options) (*Set, er
 	left := &groups{mark: mark}
 	s := &Set{
 		version: opts.Version,
+		root:    root,
 		List:    builtinTools(root, dir, box, left),
 		closers: []func() error{reapAll, left.kill},
 	}

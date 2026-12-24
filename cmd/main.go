@@ -1,6 +1,5 @@
-// Command agenth is a minimal agent: give it a prompt or a file, or start it
-// with neither and let a parent process drive it over ACP.
-package main
+// Package cmd is the command line of agenth.
+package cmd
 
 import (
 	"cmp"
@@ -65,7 +64,8 @@ This needs the bubblewrap package (bwrap); without it agenth stops.
 Over ACP there is no sandbox, and the parent is asked first.
 `
 
-func main() {
+// Main runs agenth with the arguments of the process, and exits if it fails.
+func Main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {

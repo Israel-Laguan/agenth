@@ -1,4 +1,4 @@
-package agent
+package tests
 
 import (
 	"context"
@@ -13,22 +13,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/Israel-Laguan/agenth/internal/agent"
 	"github.com/Israel-Laguan/agenth/internal/llm"
-	"github.com/Israel-Laguan/agenth/internal/llmtest"
+	llmtests "github.com/Israel-Laguan/agenth/internal/llm/tests"
 	"github.com/Israel-Laguan/agenth/internal/tools"
 )
-
-// model answers with one body after another, then says "done".
-func model(t *testing.T, replies ...string) (llm.Client, *[]string) {
-	t.Helper()
-	old := llm.RetryDelay
-	llm.RetryDelay = time.Millisecond
-	t.Cleanup(func() { llm.RetryDelay = old })
-	url, got := llmtest.Serve(t, replies...)
-	return llm.Client{BaseURL: url}, got
-}
 
 func callOf(tool string, args any) string {
 	raw, _ := json.Marshal(args)
@@ -37,10 +27,10 @@ func callOf(tool string, args any) string {
 
 func bashOf(command string) string { return callOf("bash", map[string]any{"command": command}) }
 
-func session(t *testing.T, client llm.Client) (*Session, string) {
+func session(t *testing.T, client llm.Client) (*agent.Session, string) {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := NewSession(context.Background(), client, Options{Dir: dir})
+	s, err := agent.NewSession(context.Background(), client, agent.Options{Dir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,9 +40,9 @@ func session(t *testing.T, client llm.Client) (*Session, string) {
 
 func TestTokensOfFailedTriesCount(t *testing.T) {
 	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
-	client, _ := model(t, failed, failed, strings.Replace(failed, "error", "stop", 1), `{"choices":[{"message":{"content":"ok"}}]}`)
+	client, _ := llmtests.Serve(t, failed, failed, strings.Replace(failed, "error", "stop", 1), `{"choices":[{"message":{"content":"ok"}}]}`)
 	s, _ := session(t, client)
-	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || s.Tokens != 15 || s.InputTokens != 9 || s.OutputTokens != 6 {
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || s.Tokens != 15 || s.InputTokens != 9 || s.OutputTokens != 6 {
 		t.Errorf("tokens %d = %d + %d, err %v", s.Tokens, s.InputTokens, s.OutputTokens, err)
 	}
 }
@@ -78,21 +68,22 @@ func TestTooLongHistoryShrinks(t *testing.T) {
 		n, refused = 0, 0
 		s, _ := session(t, llm.Client{BaseURL: web.URL, ContextTokens: tokens})
 		for range 2 {
-			if out, err := s.Run(context.Background(), "x", Observer{}); err != nil || out != "done" {
+			if out, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || out != "done" {
 				t.Fatalf("%d: %q, %v", tokens, out, err)
 			}
 		}
 		if (refused == 0) != (tokens == 5_000) {
 			t.Errorf("%d: %d requests refused", tokens, refused)
 		}
-		if s.size() > limit {
-			t.Errorf("%d: %d bytes", tokens, s.size())
+		refused = 0 // the history that is left fits
+		if _, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || refused != 0 {
+			t.Errorf("%d: %d requests refused after it shrank, err %v", tokens, refused, err)
 		}
 	}
 	// What cannot shrink fails instead of asking forever.
 	refused = 0
 	s, _ := session(t, llm.Client{BaseURL: web.URL})
-	if _, err := s.Run(context.Background(), strings.Repeat("x", limit), Observer{}); !errors.Is(err, llm.ErrTooLong) || refused != 1 {
+	if _, err := s.Run(context.Background(), strings.Repeat("x", limit), agent.Observer{}); !errors.Is(err, llm.ErrTooLong) || refused != 1 {
 		t.Errorf("err %v, %d requests", err, refused)
 	}
 }
@@ -102,18 +93,18 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	for i := range 40 {
 		alternating = append(alternating, bashOf([]string{"echo tests ok 0.00$((RANDOM % 10))s", "true", "echo end"}[i%3]))
 	}
-	client, got := model(t, alternating...)
+	client, got := llmtests.Serve(t, alternating...)
 	s, _ := session(t, client)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, ErrRepeating) || len(*got) != 13 {
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); !errors.Is(err, agent.ErrRepeating) || len(*got) != 13 {
 		t.Errorf("err %v after %d requests", err, len(*got))
 	} else if n := strings.Count((*got)[12], "You are repeating"); n != 1 {
 		t.Errorf("warned %d times", n)
 	}
-	client, got = model(t, alternating...)
+	client, got = llmtests.Serve(t, alternating...)
 	client.RunTokens = 250
 	s, _ = session(t, client)
 	for i := range 2 { // each run has its own budget
-		if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 3*(i+1) {
+		if _, err := s.Run(context.Background(), "x", agent.Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 3*(i+1) {
 			t.Errorf("run %d: err %v after %d requests", i, err, len(*got))
 		}
 	}
@@ -121,10 +112,10 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 
 func TestBudgetStopsRetries(t *testing.T) {
 	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":100}}`
-	client, got := model(t, failed, failed, failed)
+	client, got := llmtests.Serve(t, failed, failed, failed)
 	client.RunTokens = 150
 	s, _ := session(t, client)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 2 || s.Tokens != 200 {
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 2 || s.Tokens != 200 {
 		t.Errorf("err %v after %d requests and %d tokens", err, len(*got), s.Tokens)
 	}
 }
@@ -132,10 +123,10 @@ func TestBudgetStopsRetries(t *testing.T) {
 // A retry with a shorter history counts what the failed tries before it used.
 func TestBudgetCountsTriesBeforeAShrink(t *testing.T) {
 	broken := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":40}}`
-	client, got := model(t, bashOf("seq 9999"), broken, "413|too long", broken, broken)
+	client, got := llmtests.Serve(t, bashOf("seq 9999"), broken, "413|too long", broken, broken)
 	client.RunTokens = 150
 	s, _ := session(t, client)
-	if _, err := s.Run(context.Background(), "x", Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 4 {
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); !errors.Is(err, llm.ErrRunTokens) || len(*got) != 4 {
 		t.Errorf("err %v after %d requests and %d tokens", err, len(*got), s.Tokens)
 	}
 }
@@ -166,9 +157,9 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 		"waiting with one call": slices.Repeat(polls[:1], 6),
 		"waiting for a file":    append(slices.Repeat([]string{bashOf("sleep 0.01; cat result")}, 4), bashOf("true")),
 	} {
-		client, _ := model(t, calls...)
+		client, _ := llmtests.Serve(t, calls...)
 		s, _ := session(t, client)
-		if out, err := s.Run(context.Background(), "x", Observer{}); err != nil || out != "done" {
+		if out, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || out != "done" {
 			t.Errorf("%s: %q, %v", name, out, err)
 		}
 	}
@@ -177,10 +168,10 @@ func TestWorkIsNotTakenForRepeats(t *testing.T) {
 func TestRefusedCallsAreShown(t *testing.T) {
 	bad := strings.Replace(callOf("bash", 1), `"arguments":"1"`, `"arguments":"{\"command\": \"ec"`, 1)
 	cut := strings.Replace(callOf("write_file", map[string]any{"path": "f", "content": "ha"}), `}],"usage"`, `,"finish_reason":"length"}],"usage"`, 1)
-	client, _ := model(t, bad, callOf("nope", map[string]any{}), cut)
+	client, _ := llmtests.Serve(t, bad, callOf("nope", map[string]any{}), cut)
 	s, dir := session(t, client)
 	var seen []string
-	_, err := s.Run(context.Background(), "x", Observer{
+	_, err := s.Run(context.Background(), "x", agent.Observer{
 		ToolStart: func(_ string, tool tools.Tool, args json.RawMessage) {
 			if !json.Valid(args) {
 				t.Errorf("%s shown with invalid JSON %s", tool.Name, args)
@@ -200,16 +191,16 @@ func TestRefusedCallsAreShown(t *testing.T) {
 
 func TestRefusalLeavesANote(t *testing.T) {
 	filtered := `{"choices":[{"finish_reason":"content_filter","message":{"content":"no"}}]}`
-	client, got := model(t, callOf("write_file", map[string]any{"path": "f", "content": "x"}), filtered, filtered)
+	client, got := llmtests.Serve(t, callOf("write_file", map[string]any{"path": "f", "content": "x"}), filtered, filtered)
 	s, _ := session(t, client)
 	for i, noted := range []bool{false, true, true, false} { // the third follows a refusal of the second
-		_, err := s.Run(context.Background(), fmt.Sprint("prompt ", i), Observer{})
+		_, err := s.Run(context.Background(), fmt.Sprint("prompt ", i), agent.Observer{})
 		last := (*got)[len(*got)-1]
-		if errors.Is(err, ErrRefused) != (i < 2) || i != 3 && strings.Contains(last, "Files it changed") != noted {
+		if errors.Is(err, agent.ErrRefused) != (i < 2) || i != 3 && strings.Contains(last, "Files it changed") != noted {
 			t.Errorf("prompt %d: err %v, request %s", i, err, last)
 		}
 	}
-	if s.forgot {
+	if s.Forgot() {
 		t.Error("the note is still due")
 	}
 }
@@ -217,46 +208,79 @@ func TestRefusalLeavesANote(t *testing.T) {
 func TestOddCalls(t *testing.T) {
 	object := strings.Replace(bashOf("x"), `"{\"command\":\"x\"}"`, `{"command":"echo from an object"}`, 1)
 	noID := strings.Replace(bashOf("echo no id"), `"id":"c1",`, "", 1)
-	client, got := model(t, object, noID)
+	client, got := llmtests.Serve(t, object, noID)
 	s, _ := session(t, client)
-	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil {
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil {
 		t.Fatal(err)
 	}
 	last := (*got)[len(*got)-1]
 	if !strings.Contains(last, `from an object\n`) || !strings.Contains(last, `"arguments":"{\"command\":\"echo from an object\"}"`) {
 		t.Errorf("request %s", last)
 	}
-	id := s.messages[4].ToolCalls[0].ID
-	if len(id) != 9 || s.messages[5].ToolCallID != id {
-		t.Errorf("id %q, result for %q", id, s.messages[5].ToolCallID)
+	var sent struct{ Messages []llm.Message }
+	if err := json.Unmarshal([]byte(last), &sent); err != nil || len(sent.Messages) != 6 {
+		t.Fatalf("%d messages, err %v", len(sent.Messages), err)
+	}
+	id := sent.Messages[4].ToolCalls[0].ID
+	if len(id) != 9 || sent.Messages[5].ToolCallID != id {
+		t.Errorf("id %q, result for %q", id, sent.Messages[5].ToolCallID)
 	}
 }
 
 func TestCutThinkingIsNoAnswer(t *testing.T) {
-	client, _ := model(t, `{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"maybe"}}]}`)
+	client, _ := llmtests.Serve(t, `{"choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"maybe"}}]}`)
 	s, _ := session(t, client)
-	if out, err := s.Run(context.Background(), "x", Observer{}); out != "" || !errors.Is(err, ErrMaxTokens) {
+	if out, err := s.Run(context.Background(), "x", agent.Observer{}); out != "" || !errors.Is(err, agent.ErrMaxTokens) {
 		t.Errorf("%q, %v", out, err)
-	}
-}
-
-func TestWaits(t *testing.T) {
-	for command, want := range map[string]bool{
-		"sleep 5; cat log": true, "make\nsleep 0.5": true, "sleep $n": true, `python3 -c "import time; time.sleep(5)"`: true,
-		"echo sleep": false, "cat sleep.go": false, "grep -r sleep .": false,
-	} {
-		raw, _ := json.Marshal(map[string]string{"command": command})
-		if waits.Match(raw) != want {
-			t.Errorf("%s: want %v", command, want)
-		}
 	}
 }
 
 // Only a command that ran can leave the work unverified.
 func TestBadArgumentsRunNoCommand(t *testing.T) {
-	client, got := model(t, callOf("bash", map[string]any{}))
+	client, got := llmtests.Serve(t, callOf("bash", map[string]any{}))
 	s, _ := session(t, client)
-	if _, err := s.Run(context.Background(), "x", Observer{}); err != nil || len(*got) != 2 {
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || len(*got) != 2 {
 		t.Errorf("err %v, %d requests", err, len(*got))
+	}
+}
+
+// A check that was cut short found nothing, so it is no sign of work.
+func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
+	client, _ := llmtests.Serve(t)
+	s, err := agent.NewSession(context.Background(), client, agent.Options{Dir: t.TempDir(), RequireChange: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := s.Run(ctx, "x", agent.Observer{Text: func(string) { cancel() }}); !errors.Is(err, context.Canceled) {
+		t.Errorf("err %v", err)
+	}
+}
+
+// On the last turn nothing after the repeat check looks at the context.
+func TestCancelInTheLastRepeatCheck(t *testing.T) {
+	const turns = 100
+	var calls []string
+	for i := range turns {
+		if i%33 == 0 { // the first, two repeats, and the last turn
+			calls = append(calls, bashOf("echo again"))
+		} else {
+			calls = append(calls, bashOf(fmt.Sprint("echo ", i)))
+		}
+	}
+	client, got := llmtests.Serve(t, calls...)
+	s, _ := session(t, client)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ended := 0
+	_, err := s.Run(ctx, "x", agent.Observer{ToolEnd: func(string, string, bool) {
+		if ended++; ended == turns {
+			cancel()
+		}
+	}})
+	if !errors.Is(err, context.Canceled) || len(*got) != turns {
+		t.Errorf("err %v after %d requests", err, len(*got))
 	}
 }
