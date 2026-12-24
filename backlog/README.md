@@ -14,7 +14,7 @@ agent) is agentd's.
 - [x] Checked with real models in agentd's jail.
 - [x] Release workflow.
 - [x] Run under a real agentd daemon after the stress test: [findings](stress-test-findings.md#under-agentd).
-- [ ] Push the tag `v0.1.0`, and check that agentd runs the published binary.
+- [x] Push the tag `v0.1.0`, and check that agentd runs the published binary.
 
 ## In agentd
 
@@ -22,7 +22,6 @@ agenth is usable without these. They make it convenient.
 
 | Item | Why |
 | --- | --- |
-| Merge the branch `fix/acp-unverified-reports` (A1 and A6 in the [findings](stress-test-findings.md#under-agentd)). | Until then, unverified work counts as done, and a right answer can be lost over the shape of its report. |
 | Show agenth's stop reason to the person, and in the timeline (A2). | They read only "the agent reported no outcome", after 3 paid attempts. |
 | Allow the tools of other MCP servers (A3). | All are refused, so `-mcp` is of no use there. |
 | Do not read "429" in an MCP server's stderr as a quota problem (A4). | The task waits for a quota that is not the problem. |
