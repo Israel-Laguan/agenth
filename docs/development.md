@@ -4,25 +4,23 @@
 
 | Folder | What it does |
 | --- | --- |
-| `cmd/agenth` | The program: flags, the environment, profiles, the version, the run log. The rest gets these as values |
+| `main.go` | Starts `cmd`. It is at the root because Go names the program after its folder, or here the module |
+| `cmd` | The command line: flags, the environment, profiles, the version, the run log. The rest gets these as values |
 | `internal/acpserver` | Lets a parent process drive the agent over ACP |
 | `internal/agent` | The loop: asks the model, runs its calls, notices when it is stuck, shortens the history |
 | `internal/tools` | What a model can call: `bash`, files and MCP servers. Also the sandbox, and ending what was left running |
 | `internal/llm` | Requests to the model API, retries, and the many shapes of its replies |
-| `internal/llmtest` | A fake model API for tests |
 
 Imports go one way:
 
 ```mermaid
 flowchart LR
-  cmd["cmd/agenth"] --> acpserver --> agent --> tools
+  main.go --> cmd --> acpserver --> agent --> tools
   agent --> llm
 ```
 
-`cmd/agenth` also imports the others directly, and `acpserver` uses types from `llm` and `tools`.
+`cmd` also imports the others directly, and `acpserver` uses types from `llm` and `tools`.
 `tools` and `llm` import none of the others.
-
-The folder is `cmd/agenth`, not just `cmd`, because `go install` names the program after it.
 
 ## Build and test
 
@@ -37,8 +35,13 @@ go test -race ./...
 GOOS=darwin go vet ./...   # it must still compile for macOS
 ```
 
-The tests in `cmd/agenth` run the real program against a fake model API, so they show whether a change
-is visible to users. The others test one package from the inside. No test needs a key or the network.
+Tests are in the `tests` folder of their package. Go compiles that folder as a package of its own, so
+they use only what the package exports. A test that needs something private stays next to the code.
+The tests in `cmd/tests` run the real program against a fake model API, so they show whether a change
+is visible to users. No test needs a key or the network.
+The tests of other packages can use the fake model API in `internal/llm/tests/server.go`.
+
+`go test -cover` counts only a test's own package. For the real numbers, add `-coverpkg=./...`.
 
 ## Decisions
 

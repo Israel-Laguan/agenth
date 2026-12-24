@@ -1,19 +1,21 @@
-package tools
+package tests
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 	"time"
 )
 
 func TestFingerprint(t *testing.T) {
-	s, _ := newSet(t)
+	s, _, err := newSet(t)
+	if err != nil {
+		t.Fatal(err)
+	}
 	run := func(command string) {
 		t.Helper()
 		time.Sleep(20 * time.Millisecond) // the clock of a file system is coarse
 		raw, _ := json.Marshal(map[string]string{"command": command})
-		if out, err := s.List[0].Run(context.Background(), raw); err != nil {
+		if out, err := call(s, "bash", string(raw)); err != nil {
 			t.Fatalf("%s: %q, %v", command, out, err)
 		}
 	}

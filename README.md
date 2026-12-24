@@ -39,11 +39,11 @@ sha256sum -c --ignore-missing checksums.txt &&
   install -D agenth-linux-amd64 ~/.local/bin/agenth
 ```
 
-Or build it with Go, from a clone with `go install ./cmd/agenth`, or, from the first
+Or build it with Go, from a clone with `go install .`, or, from the first
 release after v0.1.0 on, without one:
 
 ```sh
-go install github.com/Israel-Laguan/agenth/cmd/agenth@latest
+go install github.com/Israel-Laguan/agenth@latest
 ```
 
 `agenth -version` shows which one you have.

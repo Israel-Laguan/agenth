@@ -1,4 +1,4 @@
-package main
+package tests
 
 import (
 	"context"
@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Israel-Laguan/agenth/cmd"
 )
 
 // The test binary doubles as agenth itself and as an MCP server.
@@ -20,7 +22,7 @@ func TestMain(m *testing.M) {
 	switch os.Getenv("AGENTH_TEST_AS") {
 	case "agenth":
 		_ = os.Setenv("AGENTH_TEST_AS", "")
-		main()
+		cmd.Main()
 		os.Exit(0)
 	case "mcp":
 		_ = echoServer().Run(context.Background(), &mcp.StdioTransport{})
@@ -109,7 +111,7 @@ func TestStartupErrors(t *testing.T) {
 			t.Errorf("%v: stdout %q, stderr %q, err %v; want %q", args, stdout, stderr, err, want)
 		}
 	}
-	if stdout, _, err := output(agenth(m, "-h")); err != nil || stdout != usage {
+	if stdout, _, err := output(agenth(m, "-h")); err != nil || !strings.HasPrefix(stdout, "agenth - ") || !strings.HasSuffix(stdout, "the parent is asked first.\n") {
 		t.Errorf("-h printed %q, err %v", stdout, err)
 	}
 	if stdout, _, err := output(agenth(m, "-version")); err != nil || stdout != "agenth dev\n" {
