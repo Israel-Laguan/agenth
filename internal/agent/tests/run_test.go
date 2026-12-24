@@ -243,3 +243,18 @@ func TestBadArgumentsRunNoCommand(t *testing.T) {
 		t.Errorf("err %v, %d requests", err, len(*got))
 	}
 }
+
+// A check that was cut short found nothing, so it is no sign of work.
+func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
+	client, _ := llmtests.Serve(t)
+	s, err := agent.NewSession(context.Background(), client, agent.Options{Dir: t.TempDir(), RequireChange: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := s.Run(ctx, "x", agent.Observer{Text: func(string) { cancel() }}); !errors.Is(err, context.Canceled) {
+		t.Errorf("err %v", err)
+	}
+}

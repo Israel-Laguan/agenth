@@ -287,8 +287,13 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 				reminder, problem = emptyAnswer, ErrNoAnswer
 			case s.bashFailed:
 				reminder, problem = commandFailed, ErrCommandFailed
-			case s.requireChange && s.tools.Fingerprint(ctx) == before:
-				reminder, problem = nothingChanged, ErrNoChange
+			case s.requireChange:
+				switch s.tools.Fingerprint(ctx) {
+				case "": // cut short, so it does not say whether anything changed
+					return "", ctx.Err()
+				case before:
+					reminder, problem = nothingChanged, ErrNoChange
+				}
 			}
 			if problem == nil || reminded[problem] {
 				return text, problem
