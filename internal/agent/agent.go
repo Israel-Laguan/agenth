@@ -5,16 +5,15 @@ package agent
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -118,9 +117,11 @@ type Tool struct {
 
 // Observer follows a run. The zero value ignores everything and allows every tool.
 type Observer struct {
-	Text      func(string)
-	Thought   func(string)
-	Retry     func(string) // the model API failed and is asked again
+	Text    func(string)
+	Thought func(string)
+	Retry   func(string) // the model API failed and is asked again
+	// Asked follows each request to the model, failed or not, with its retries.
+	Asked     func(took time.Duration, inputTokens, outputTokens int)
 	ToolStart func(id string, t Tool, args json.RawMessage)
 	ToolRun   func(id string) // it was allowed
 	ToolEnd   func(id, output string, failed bool)
@@ -398,28 +399,6 @@ func (s *Session) addToLastResult(note string) {
 	last.Content = &text
 }
 
-// fingerprint changes when any file under root does, whichever tool did it.
-// It skips .git, which even "git status" writes to.
-func fingerprint(root *os.Root) string {
-	h := sha256.New()
-	_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // unreadable, so it looks the same each time
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if info, err := d.Info(); err == nil {
-			fmt.Fprintf(h, "%q %v %d %d\n", path, info.Mode(), info.Size(), info.ModTime().UnixNano())
-		}
-		return nil
-	})
-	return string(h.Sum(nil))
-}
-
 // complete asks the model once, and counts the tokens of failed tries too.
 // used is what the run has used before.
 func (s *Session) complete(ctx context.Context, obs Observer, used int) (completion, error) {
@@ -428,11 +407,15 @@ func (s *Session) complete(ctx context.Context, obs Observer, used int) (complet
 		llm.RunTokens = max(llm.RunTokens-used, 1) // 0 would be no limit
 	}
 	llm.retry = obs.Retry
+	start, in, output := time.Now(), s.InputTokens, s.OutputTokens
 	out, err := llm.complete(ctx, s.messages, s.tools)
 	for _, u := range []usage{out.failed, out.Usage} {
 		s.Tokens += u.TotalTokens
 		s.InputTokens += u.PromptTokens
 		s.OutputTokens += u.CompletionTokens
+	}
+	if obs.Asked != nil {
+		obs.Asked(time.Since(start), s.InputTokens-in, s.OutputTokens-output)
 	}
 	return out, err
 }

@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -104,6 +105,13 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("-net is for the sandbox, so it cannot go with -no-sandbox")
 	}
 
+	for _, kv := range os.Environ() { // AGENTH_SESSION is there when another agenth runs this one
+		name, value, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "AGENTH_") && value != "" && name != "AGENTH_SESSION" && !slices.Contains(strings.Fields(usage), name) {
+			status("%s is not a variable agenth knows, so it is ignored (see agenth -h)", name)
+		}
+	}
+
 	var llm agent.LLM
 	var err error
 	if set["profile"] {
@@ -184,11 +192,12 @@ func runOnce(ctx context.Context, llm agent.LLM, opts agent.Options, prompt stri
 	}
 	defer func() { _ = s.Close() }()
 	status("working (model %s)", describe(llm))
-	reply, err := s.Run(ctx, prompt, agent.Observer{Retry: func(text string) { status("%s", text) }})
+	reply, err := s.Run(ctx, prompt, runLog(llm.APIKey, status))
 	if reply != "" {
 		fmt.Println(reply)
 	}
 	if err != nil {
+		status("failed (%d turns, %d tokens)", s.Turns, s.Tokens)
 		return err
 	}
 	status("done (%d turns, %d tokens)", s.Turns, s.Tokens)

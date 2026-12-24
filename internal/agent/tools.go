@@ -3,10 +3,12 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -324,6 +326,28 @@ func relative(dir, path string) string {
 		}
 	}
 	return path
+}
+
+// fingerprint changes when any file under root does, whichever tool did it.
+// It skips .git, which even "git status" writes to.
+func fingerprint(root *os.Root) string {
+	h := sha256.New()
+	_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable, so it looks the same each time
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			fmt.Fprintf(h, "%q %v %d %d\n", path, info.Mode(), info.Size(), info.ModTime().UnixNano())
+		}
+		return nil
+	})
+	return string(h.Sum(nil))
 }
 
 // bashEnv keeps our environment, which may hold tokens, away from commands the

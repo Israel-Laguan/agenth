@@ -203,7 +203,11 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonRefusal, Usage: usage}, nil
 	}
-	return acp.PromptResponse{}, acp.NewInternalError(map[string]any{"error": err.Error()})
+	data := map[string]any{"error": err.Error()}
+	if usage != nil { // an error answer has no field for it
+		data["usage"] = usage
+	}
+	return acp.PromptResponse{}, acp.NewInternalError(data)
 }
 
 func promptText(blocks []acp.ContentBlock) (string, error) {

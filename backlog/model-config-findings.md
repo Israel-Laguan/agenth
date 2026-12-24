@@ -1,8 +1,7 @@
 # Findings: how agenth's config describes a model
 
-Research and experiments of 2026-12-23, for [the spike](spike-model-config.md). agenth's code
-was not changed. A prototype on a throwaway copy ran the recommended format. The format and the
-four changes for every model are in agenth since, so "today" below means before them.
+Research and experiments of 2026-12-23. agenth's code was not changed. A prototype on a throwaway
+copy ran the recommended format. The format and the four changes for every model are in agenth since, so "today" below means before them.
 
 Evidence marks: **[T]** tested here, **[D]** official docs, **[S]** source code. Anything else says so.
 
@@ -87,10 +86,9 @@ is a hard failure, not a detail: turning thinking off works for Nemotron and is 
 It also repeats the key once per model. If you never expect to change models with `-model`, flat
 is less code and enough.
 
-### One constraint in the spike is wrong
+### A shared section reaches the jail
 
-The spike says a shared section elsewhere in the file would not reach the jail. **It does.** agentd
-filters only the entries inside `under`, and copies the file's other top-level fields as they are
+agentd filters only the entries inside `under`, and copies the file's other top-level fields as they are
 (`internal/agent/acp/adapter_home.go`, `writeLogin`, and its adapter guide). Run through that code,
 a top-level `providers` object arrived complete, with its key **[T]**. So C would work, but its
 keys would be readable by the commands of every run. That is why C lost, not missing data.
@@ -127,7 +125,7 @@ entries of the *chosen* profile are checked, and values in other profiles are no
 
 **A typo inside `params` cannot be caught.** OpenRouter and inferzero both accepted `max_token` and
 an invented field without a word **[T]**. Two cheap helps: print the params in use on the
-`working (model …)` line, and show output tokens in the run log the backlog already plans.
+`working (model …)` line, and show output tokens in the run log. agenth does both now.
 
 **Headers:** not needed. No model tested or researched requires one for plain chat with a key.
 
@@ -245,17 +243,7 @@ slower than with no settings (107 s, 10 turns). One run each cannot say whether 
 The format and rules 1 and 2 above took about 50 more lines, and agenth's tests pass, except
 `TestSandbox`, which also fails unmodified when run from under `/tmp`.
 
-## First version, and later
-
-**First version**, done after this research:
-
-- [x] `params` and `context_tokens` on the profile and in `models`, with aliases and protected fields
-- [x] Refuse to run cut tool calls
-- [x] Send thinking back, and read `reasoning`
-- [x] The params on the status line, and the note for a model that is not listed
-- [x] README: the example above, and the generated profile for local models
-
-**Later**, when something needs it:
+## Later, when something needs it
 
 - Reading the context size from the API: `context_length` (OpenRouter, Poolside, inferzero),
   `meta.n_ctx` (llama.cpp, inferzero), `max_model_len` (vLLM), `context_window` (DeepSeek). Ollama's
@@ -268,7 +256,7 @@ The format and rules 1 and 2 above took about 50 more lines, and agenth's tests 
 
 ## Not tested, and what would change this
 
-- **Only two APIs answered, not the three the spike asked for.** Poolside lists both Laguna models as
+- **Only two APIs answered, not the three that were planned.** Poolside lists both Laguna models as
   available, but every chat request failed, and its two older names are gone. Nothing about
   Laguna beyond that outage was observed.
 - DeepSeek, Gemini, OpenAI, Anthropic, Ollama, llama.cpp and vLLM are from docs or source only. The

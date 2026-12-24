@@ -76,6 +76,10 @@ agenth                                  # no task: serve ACP on stdin/stdout
 The result goes to stdout. Status and errors go to stderr, and a failure exits
 with code 1. `agenth -h` lists the options.
 
+stderr also gets a log of the run: the time and tokens of each model call, and each tool
+call with the end of its result. Your API key and keys in well-known formats are hidden,
+but other secrets a command prints are not, so take care where you store the log.
+
 ### Profiles
 
 To switch between models, put them in `~/.agenth/config.json` (`chmod 600` it, as
@@ -200,7 +204,7 @@ projects share these routes. The other fields are in agentd's
 Two things to know about agentd today:
 
 - It refuses the tools of every MCP server but its own, so `-mcp` in `args` does not help.
-- Without the fix for A1 in the [findings](backlog/stress-test-findings.md#under-agentd), it accepts
+- Without [this fix](https://github.com/Israel-Laguan/agentd/pull/210) of 2026-12-24, it accepts
   every task the model reports as `completed`, also if agenth says at the end that the last
   command failed or that it stopped the run. With it, such a task goes to a person.
 
@@ -214,7 +218,7 @@ Two things to know about agentd today:
 - **ACP:** the parent sends prompts, gets the text, thinking and tool calls as
   updates, and can cancel. A prompt sent while another runs waits for it. The parent is
   asked before every tool except `read_file`. Each prompt reports its token
-  usage, if the model API does.
+  usage, if the model API does. If it fails, the usage is in the error's `data.usage`.
 - **Limits:** a run stops after 100 turns, when the same calls give the same
   results 3 times in a row, when it keeps going back to earlier calls that give the
   same results, or when every tool call fails for 10 turns in a row. For the last two
