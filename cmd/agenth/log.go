@@ -13,9 +13,9 @@ import (
 // maxLogged is how many bytes of a call and of its result the log shows.
 const maxLogged = 300
 
-// keys matches the known formats of API keys and tokens, also right behind an
-// escaped line break, as in the text of a JSON file.
-var keys = regexp.MustCompile(`(\b|\\[nrt])((sk|pk|rk)[-_][\w-]{16,}|gh[a-z]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|` +
+// keys matches the known formats of API keys and tokens, also right behind a
+// JSON escape, as in the text of a JSON file.
+var keys = regexp.MustCompile(`(\b|\\([bfnrt]|u[0-9a-fA-F]{4}))((sk|pk|rk)[-_][\w-]{16,}|gh[a-z]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|` +
 	`xox[a-z]-[\w-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}\b|AIza[\w-]{30,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*|` +
 	`(?i:bearer\s+)[\w.~+/-]{16,})|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(-----END [A-Z ]*PRIVATE KEY-----|$)`)
 

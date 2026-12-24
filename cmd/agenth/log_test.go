@@ -39,6 +39,7 @@ func TestRunLogHidesEscapedKeys(t *testing.T) {
 		`{"b":1.0, "a":"x\nsk-abcdefghij0123456789 && <y>"}`: `{"b":1.0,"a":"x\n[key] && <y>"}`,
 		`{"a":"my\u002down-key"}`:                            `{"a":"[key]"}`,
 		`"{\"a\":\"\\nsk-abcdefghij0123456789"`:              `"{\"a\":\"[key]"`, // a cut call, shown as text
+		`"{\"a\":\"\\u003csk-abcdefghij0123456789"`:          `"{\"a\":\"[key]"`,
 	} {
 		if log.ToolStart("1", agent.Tool{Title: "t"}, []byte(args)); got != "t "+want {
 			t.Errorf("%s: %s", args, got)
