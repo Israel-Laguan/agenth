@@ -9,7 +9,7 @@ bench/run.sh agenth opencode cline    # the same free model in all three
 bench/run.sh agenth claude agy codex  # these three only run their own models
 ```
 
-You need Linux, Go, bubblewrap 0.11 or later, and the other agents installed. Every run is a real model call:
+You need Linux, Go, bubblewrap 0.12.0 or later, and the other agents installed. Every run is a real model call:
 free models have a daily limit of requests, and agy, codex and claude use your login and its quota.
 
 | Variable | Meaning | Default |
@@ -39,7 +39,7 @@ The reason for a failure is in the run's `.check.log`.
 
 | Column | Meaning |
 | --- | --- |
-| `result` | `pass`, `fail`, `timeout`, or `error`: the check failed and the agent ended with an exit code other than 0 |
+| `result` | `pass`: the check passed, whatever the exit code. `fail`: it failed, and the agent ended with 0. `error`: it failed, and the agent ended with another code. `timeout`: the agent was stopped, and its files were not checked |
 | `seconds` | Time of the agent alone, with its start and without the check |
 | `turns` | Answers of the model |
 | `tokens in`, `tokens out` | Sum over all turns, with cached and thinking tokens |
@@ -71,7 +71,7 @@ The mean time in the summary is of passed runs only.
 - agy also reaches your session bus, as its login is in the keyring. Through it, it can start programs outside
   the sandbox.
 - **opencode and cline have your OpenRouter key in their environment**, so the commands they run can read it and
-  send it out, and it can end up in the logs. Use a key with a spending limit.
+  send it out, and it can end up in the logs, which only your user can read. Use a key with a spending limit.
 - **What stays open:** the network, with servers on your computer and, on many systems, your X display, and
   reading files outside your home. Use a separate user or machine if that is too much.
 - Every run starts with an empty Go build cache, so no agent gains from the one before it.

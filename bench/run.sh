@@ -158,6 +158,7 @@ for agent; do
 done
 
 out=$bench/results/$(date +%Y%m%d-%H%M%S)-$$
+umask 077 # opencode and cline have the API key, so their logs may too
 mkdir -p "$out"
 echo 'module results' >"$bench/results/go.mod" # or go test ./... in this repository could run what agents left
 printf 'agent\ttask\trun\tresult\tseconds\tturns\ttokens in\ttokens out\texit code\tstart\tmodel\tversion\n' | tee "$out/results.tsv"

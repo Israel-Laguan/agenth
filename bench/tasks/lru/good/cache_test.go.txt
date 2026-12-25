@@ -3,10 +3,22 @@ package main
 import "testing"
 
 func TestCache(t *testing.T) {
-	c := NewCache(1)
+	c := NewCache(2)
+	gone := func(key string) {
+		t.Helper()
+		if _, ok := c.Get(key); ok {
+			t.Errorf("%s was not dropped", key)
+		}
+	}
 	c.Put("a", 1)
 	c.Put("b", 2)
-	if _, ok := c.Get("a"); ok {
-		t.Fatal("a was not dropped")
+	c.Get("a")
+	c.Put("c", 3)
+	gone("b")
+	c.Put("a", 4)
+	c.Put("d", 5)
+	gone("c")
+	if v, ok := c.Get("a"); !ok || v != 4 {
+		t.Errorf("Get(a) = %d, %v; want 4, true", v, ok)
 	}
 }

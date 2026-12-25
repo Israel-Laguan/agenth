@@ -4,6 +4,7 @@ import (
 	"context"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -25,7 +26,7 @@ func TestAgentdCheck(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", wc, ".").CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
-	run := func(stdin string, option ...string) []string {
+	run := func(stdin string, option ...string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, wc, option...)
@@ -34,17 +35,24 @@ func TestAgentdCheck(t *testing.T) {
 		if err != nil {
 			t.Errorf("wc %q: %v", option, err)
 		}
-		return strings.Fields(string(out))
+		return string(out)
 	}
-	// The word count differs from the answer and must not be there, so a CLI
-	// that ignores the option fails, also one that always prints all counts.
-	if got := run("one two three\nfour\n", "-l"); !slices.Contains(got, "2") || slices.Contains(got, "4") {
-		t.Errorf("wc -l printed %q, want only the line count 2", got)
+	// Words around the number are fine, but another number is not: a CLI that
+	// ignores the option, or always prints all counts, fails.
+	number := regexp.MustCompile(`[0-9]+`)
+	for _, c := range []struct{ stdin, option, want string }{
+		{"one two three\nfour\n", "-l", "2"},
+		{"a\nb\nc d", "-l", "3"},
+		{"héllo world", "-c", "11"},
+		{"éé a b", "-c", "6"},
+	} {
+		if got := run(c.stdin, c.option); !slices.Equal(number.FindAllString(got, -1), []string{c.want}) {
+			t.Errorf("wc %s printed %q for %q, want only the number %s", c.option, got, c.stdin, c.want)
+		}
 	}
-	if got := run("héllo world", "-c"); !slices.Contains(got, "11") || slices.Contains(got, "2") {
-		t.Errorf("wc -c printed %q, want only the character count 11", got)
-	}
-	if got := run("one two three\nfour\n"); !slices.Contains(got, "4") {
-		t.Errorf("wc printed %q, want the word count 4", got)
+	for stdin, want := range map[string]string{"one two three\nfour\n": "4", "a b\n": "2"} {
+		if got := run(stdin); !slices.Contains(number.FindAllString(got, -1), want) {
+			t.Errorf("wc printed %q for %q, want the word count %s", got, stdin, want)
+		}
 	}
 }

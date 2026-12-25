@@ -24,4 +24,12 @@ func TestAgentdCheck(t *testing.T) {
 	want("added", "d", 4, true)
 	c.Put("d", 5)
 	want("kept after a replacement of the newest", "a", 9, true)
+
+	c = NewCache(1)
+	c.Put("a", 1)
+	c.Put("a", 2)
+	want("replaced in a cache of one", "a", 2, true)
+	c.Put("b", 3)
+	want("evicted from a cache of one", "a", 0, false)
+	want("added to a cache of one", "b", 3, true)
 }

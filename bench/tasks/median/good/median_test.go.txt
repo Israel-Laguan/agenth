@@ -1,9 +1,19 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestMedian(t *testing.T) {
-	if Median(nil) != 0 || Median([]float64{1, 2}) != 1.5 {
-		t.Fatal("wrong median")
+	values := []float64{4, 1, 3, 2}
+	if got := Median(values); got != 2.5 {
+		t.Errorf("Median = %v, want 2.5", got)
+	}
+	if !slices.Equal(values, []float64{4, 1, 3, 2}) {
+		t.Errorf("the slice was reordered to %v", values)
+	}
+	if Median(nil) != 0 {
+		t.Error("the median of an empty list is not 0")
 	}
 }

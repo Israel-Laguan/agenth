@@ -1,9 +1,17 @@
 package main
 
-import "testing"
+import (
+	"maps"
+	"strings"
+	"testing"
+)
 
 func TestParseConfig(t *testing.T) {
-	if got, err := ParseConfig("a = 1\n"); err != nil || got["a"] != "1" {
-		t.Fatal(got, err)
+	got, err := ParseConfig("# note\n\n a = 1 \nb=x=y#z\nc = \"  q  \"\na = 2\n")
+	if want := map[string]string{"a": "2", "b": "x=y#z", "c": "  q  "}; err != nil || !maps.Equal(got, want) {
+		t.Errorf("got %q, %v; want %q", got, err, want)
+	}
+	if _, err := ParseConfig("a = 1\n\nnonsense\n"); err == nil || !strings.Contains(err.Error(), "line 3") {
+		t.Errorf("err %v, want one with line 3", err)
 	}
 }
