@@ -92,7 +92,9 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 		Command string      `json:"command"`
 		Timeout json.Number `json:"timeout_seconds"` // models also send "30" and 30.0
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decode(raw, &args); err != nil && args.Command != "" {
+		return "", fmt.Errorf("the command did not run: %w", err) // a failure, as it may be the final test
+	} else if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrBadArgs, err)
 	}
 	if strings.TrimSpace(args.Command) == "" {

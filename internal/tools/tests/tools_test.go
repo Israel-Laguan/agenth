@@ -53,7 +53,7 @@ func TestToolArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := func(args string) (string, error) { return call(s, "bash", args) }
-	for _, args := range []string{`{}`, `null`, `{"cmd":"ls"}`, `{"command":"ls","timeout_seconds":"soon"}`} {
+	for _, args := range []string{`{}`, `null`, `{"cmd":"ls"}`, `{"timeout_seconds":"soon"}`} {
 		if _, err := run(args); !errors.Is(err, tools.ErrBadArgs) {
 			t.Errorf("%s: err %v", args, err)
 		}
@@ -66,6 +66,21 @@ func TestToolArguments(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "f"), []byte("one"), 0o600)
 	if _, err := call(s, "edit_file", `{"path":"f","old":"one","new":"one"}`); err == nil {
 		t.Error("an edit that changes nothing succeeded")
+	}
+	for _, args := range []string{`{"command":"ls","timeout_seconds":"soon"}`, `{"command":"ls","workdir":"/"}`} {
+		if _, err := run(args); err == nil || errors.Is(err, tools.ErrBadArgs) {
+			t.Errorf("%s: err %v", args, err)
+		}
+	}
+	for name, args := range map[string]string{ // ignored, append would lose the text that is there
+		"read_file": `{"path":"f","offset":2}`, "write_file": `{"path":"f","content":"two","append":true}`, "edit_file": `{"path":"f","old":"one","new":"two","all":true}`,
+	} {
+		if _, err := call(s, name, args); err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("%s %s: err %v", name, args, err)
+		}
+	}
+	if out, err := call(s, "read_file", `{"path":"f"}`); err != nil || out != "one" {
+		t.Errorf("a refused call changed the file to %q, err %v", out, err)
 	}
 }
 

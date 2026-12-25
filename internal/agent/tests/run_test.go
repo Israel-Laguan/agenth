@@ -111,6 +111,15 @@ func TestRepeatsAndBudgetStopARun(t *testing.T) {
 	}
 }
 
+// Times are left out only to compare two runs of the same tests.
+func TestModelSeesTheTimesInTestOutput(t *testing.T) {
+	client, got := llmtests.Serve(t, bashOf("printf 'test: want 1m%s, see k%s.yaml' $((29 + 1))s $((7 + 1))s"))
+	s, _ := session(t, client)
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || !strings.Contains((*got)[1], "test: want 1m30s, see k8s.yaml") {
+		t.Errorf("err %v, the model got %s", err, (*got)[1])
+	}
+}
+
 func TestBudgetStopsRetries(t *testing.T) {
 	failed := `{"choices":[{"finish_reason":"error","message":{}}],"usage":{"total_tokens":100}}`
 	client, got := llmtests.Serve(t, failed, failed, failed)
@@ -242,6 +251,15 @@ func TestBadArgumentsRunNoCommand(t *testing.T) {
 	s, _ := session(t, client)
 	if _, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || len(*got) != 2 {
 		t.Errorf("err %v, %d requests", err, len(*got))
+	}
+}
+
+// A refused test command leaves the work as unverified as a failed one.
+func TestRefusedLastCommandIsNoSuccess(t *testing.T) {
+	client, _ := llmtests.Serve(t, bashOf("true"), callOf("bash", map[string]any{"command": "false", "description": "Run tests"}))
+	s, _ := session(t, client)
+	if _, err := s.Run(context.Background(), "x", agent.Observer{}); !errors.Is(err, agent.ErrCommandFailed) {
+		t.Errorf("err %v", err)
 	}
 }
 

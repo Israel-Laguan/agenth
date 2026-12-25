@@ -297,10 +297,11 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (text st
 			}
 			s.messages = append(s.messages, llm.Message{Role: "tool", ToolCallID: call.ID, Content: &result})
 			fmt.Fprintf(&turn, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
+			timeless := result // a copy, as the model reads result itself
 			if call.Function.Name == "bash" && tests.MatchString(string(call.Function.Arguments)) {
-				result = duration.ReplaceAllString(result, "")
+				timeless = duration.ReplaceAllString(result, "")
 			}
-			fmt.Fprintf(&untimed, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
+			fmt.Fprintf(&untimed, "%q %q %q\n", call.Function.Name, call.Function.Arguments, timeless)
 		}
 		if err := ctx.Err(); err != nil {
 			return "", err // it made the calls fail, so do not blame the model below
