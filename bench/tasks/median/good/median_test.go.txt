@@ -1,0 +1,9 @@
+package main
+
+import "testing"
+
+func TestMedian(t *testing.T) {
+	if Median(nil) != 0 || Median([]float64{1, 2}) != 1.5 {
+		t.Fatal("wrong median")
+	}
+}

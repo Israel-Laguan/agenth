@@ -1,0 +1,9 @@
+package main
+
+import "testing"
+
+func TestCountWords(t *testing.T) {
+	if got := CountWords("one two  three\n"); got != 3 {
+		t.Fatalf("CountWords = %d, want 3", got)
+	}
+}

@@ -1,0 +1,9 @@
+package main
+
+import "testing"
+
+func TestParseConfig(t *testing.T) {
+	if got, err := ParseConfig("a = 1\n"); err != nil || got["a"] != "1" {
+		t.Fatal(got, err)
+	}
+}

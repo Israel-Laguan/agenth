@@ -10,6 +10,7 @@
 | `internal/agent` | The loop: asks the model, runs its calls, notices when it is stuck, shortens the history |
 | `internal/tools` | What a model can call: `bash`, files and MCP servers. Also the sandbox, and ending what was left running |
 | `internal/llm` | Requests to the model API, retries, and the many shapes of its replies |
+| `bench` | [Compares agenth](benchmark.md) with other agents on the same tasks |
 
 Imports go one way:
 

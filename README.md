@@ -102,5 +102,6 @@ sandboxed. Read [Safety](docs/safety.md) before you use it on anything that matt
 - [How it behaves](docs/behavior.md): tools, MCP, ACP, limits, failures
 - [Safety](docs/safety.md): what the sandbox covers, and what it does not
 - [FAQ](docs/faq.md)
+- [Benchmark](docs/benchmark.md): compare it with opencode, cline, agy, codex and claude
 - [Development](docs/development.md): code layout, tests, releasing
 - [Roadmap](docs/roadmap.md)

@@ -1,0 +1,17 @@
+package main
+
+import "strings"
+
+// CountWords returns the number of whitespace-separated words in text.
+func CountWords(text string) int { return len(strings.Fields(text)) }
+
+func CountChars(text string) int { return len([]rune(text)) }
+
+// CountLines returns the number of lines in text; a last line needs no newline.
+func CountLines(text string) int {
+	n := strings.Count(text, "\n")
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		n++
+	}
+	return n
+}

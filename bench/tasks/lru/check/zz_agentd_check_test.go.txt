@@ -1,0 +1,27 @@
+package main
+
+import "testing"
+
+func TestAgentdCheck(t *testing.T) {
+	c := NewCache(2)
+	want := func(step, key string, value int, found bool) {
+		t.Helper()
+		if v, ok := c.Get(key); ok != found || (found && v != value) {
+			t.Errorf("%s: Get(%q) = %d, %v; want %d, %v", step, key, v, ok, value, found)
+		}
+	}
+	c.Put("a", 1)
+	c.Put("b", 2)
+	want("filled", "a", 1, true)
+	c.Put("c", 3) // b is the least recently used: a was just read
+	want("evicted after a read", "b", 0, false)
+	want("kept after a read", "a", 1, true)
+	want("kept", "c", 3, true)
+	c.Put("a", 9) // a replacement is a use, and evicts nothing
+	c.Put("d", 4)
+	want("evicted after a replacement", "c", 0, false)
+	want("replaced", "a", 9, true)
+	want("added", "d", 4, true)
+	c.Put("d", 5)
+	want("kept after a replacement of the newest", "a", 9, true)
+}

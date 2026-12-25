@@ -1,0 +1,6 @@
+package main
+
+import "testing"
+
+// NewCache(2) is not tested here.
+func TestNewCache(t *testing.T) {}

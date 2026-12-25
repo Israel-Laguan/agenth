@@ -1,0 +1,24 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// CountWords returns the number of whitespace-separated words in text.
+func CountWords(text string) int {
+	return len(strings.Fields(text))
+}
+
+func main() {
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(CountWords(string(data)))
+}
+
+func CountLines(text string) int { return len(strings.Split(text, "\n")) }

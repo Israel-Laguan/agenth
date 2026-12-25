@@ -1,0 +1,9 @@
+package main
+
+import "testing"
+
+func TestCounts(t *testing.T) {
+	if CountLines("a\nb") != 2 || CountChars("hé") != 2 {
+		t.Fatal("wrong count")
+	}
+}
