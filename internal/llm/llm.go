@@ -172,6 +172,11 @@ var ErrRunTokens = errors.New("stopped: the run used up its token budget")
 // ErrRunTime means the run took Client.RunTime.
 var ErrRunTime = errors.New("stopped: the run used up its time budget")
 
+// errNoStream means the API refused to stream, or to count tokens when it does.
+var errNoStream = errors.New("streaming refused")
+
+var aboutStream = regexp.MustCompile(`(?i)\bstream(ing|_options)?\b`)
+
 // tooLong matches how OpenAI, Mistral, Anthropic, llama.cpp and others say that.
 var tooLong = regexp.MustCompile(`(?i)context.?(length|window|size)|(prompt|input|request) is too (long|large)|too large for model`)
 
@@ -184,14 +189,15 @@ const (
 )
 
 var (
-	llmClient = &http.Client{Timeout: 10 * time.Minute}
+	// Silence ends a request long before this, which is for a reply without end.
+	llmClient = &http.Client{Timeout: 30 * time.Minute}
 	// RetryDelay is the first wait before a request is made again. Changed in tests.
 	RetryDelay = time.Second
 )
 
 // Complete asks for the next message. tools are definitions as the API wants them.
 func (l Client) Complete(ctx context.Context, messages []Message, tools []any) (Completion, error) {
-	req := map[string]any{"model": l.Model, "messages": messages}
+	req := map[string]any{"model": l.Model, "messages": messages, "stream": true, "stream_options": map[string]bool{"include_usage": true}}
 	for k, v := range l.Params {
 		req[k] = v
 	}
@@ -207,6 +213,14 @@ func (l Client) Complete(ctx context.Context, messages []Message, tools []any) (
 	for {
 		out, attempts, wait, err := l.post(ctx, body)
 		out.Failed = failed
+		if errors.Is(err, errNoStream) {
+			delete(req, "stream")
+			delete(req, "stream_options")
+			if body, err = json.Marshal(req); err != nil {
+				return out, err
+			}
+			continue
+		}
 		tries[attempts]++
 		if err == nil || tries[attempts] >= attempts || ctx.Err() != nil {
 			return out, err
@@ -300,6 +314,13 @@ func errorText(body json.RawMessage) string {
 // post sends one request. After a failure, attempts is how many tries in all
 // that kind of failure is worth, and wait is how long the API asked us to wait.
 func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts int, wait time.Duration, err error) {
+	ctx, alive, stop := watch(ctx, maxSilence(l.BaseURL))
+	defer stop()
+	defer func() {
+		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errSilent) {
+			err = cause
+		}
+	}()
 	url := strings.TrimRight(l.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -314,7 +335,15 @@ func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts
 		return out, llmAttempts, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(resp.Body)
+	var data []byte
+	if resp.StatusCode == http.StatusOK && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		data, err = readStream(resp.Body, alive)
+	} else { // some servers ignore "stream"
+		data, err = io.ReadAll(resp.Body)
+	}
+	if errors.Is(err, errShape) {
+		return out, 0, 0, fmt.Errorf("model API: %w", err)
+	}
 	if err != nil {
 		return out, llmAttempts, 0, err
 	}
@@ -329,6 +358,9 @@ func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts
 		err := fmt.Errorf("model API: %s: %s", resp.Status, strings.TrimPrefix(reason, strconv.Itoa(resp.StatusCode)+": "))
 		if resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusBadRequest && tooLong.Match(data) {
 			err = fmt.Errorf("%w: %w", ErrTooLong, err)
+		} else if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
+			aboutStream.Match(data) && bytes.Contains(body, []byte(`"stream":true`)) {
+			err = fmt.Errorf("%w: %w", errNoStream, err)
 		}
 		return out, attempts, retryAfter(resp.Header), err
 	}

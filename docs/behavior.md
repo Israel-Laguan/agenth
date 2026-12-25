@@ -4,6 +4,8 @@
 
 - **Model:** any API with an OpenAI-compatible `/chat/completions` endpoint and
   tool calling.
+- **Streaming:** replies are streamed, only to notice a model that hangs: each one is
+  shown and used once it is complete. An API that ignores or refuses streaming still works.
 - **Context:** old tool results are dropped once the history passes about
   `context_tokens` in the profile, or `AGENTH_CONTEXT_TOKENS` (default 100000).
   If that is not enough, the results of the latest turn are cut in the middle. Set it
@@ -58,6 +60,12 @@
   after that time, also in the middle of a model request, a command or an MCP call. The
   time the parent takes to allow a call counts too. Over ACP each prompt has its own
   budget, and the stop reason is `max_turn_requests`. There is no limit by default.
+- **Silent model:** a request is made again after 4 minutes without any data from the API,
+  up to 4 times in all. For a model on this machine or in a private network it is 10
+  minutes, as a slow one is silent while it reads a long prompt. Such a model is one whose
+  `base_url` has a private address, a name without a dot, or one that ends in `.local` or
+  `.internal`. Comments that only keep the connection open do not count as data. A reply
+  that keeps coming may take 30 minutes.
 - **Rate limits:** a 429 is retried for about a minute, or as `Retry-After` says.
   If that is over 5 minutes, the run fails at once.
 
@@ -65,7 +73,7 @@
 
 - **Cut replies:** if a reply reaches the output token limit, none of its tool
   calls run, as one could hold half a file. The model is told to make smaller calls.
-- **Broken replies:** a reply that holds an error, or is not JSON at all, is tried again,
+- **Broken replies:** a reply that holds an error, breaks off, or is not JSON at all, is tried again,
   like a server error. Each retry is shown on stderr, and over ACP as a thought. A reply
   that a content filter stopped ends the run (`refusal` over ACP), and the session
   forgets that prompt. Files it changed stay changed, and the model is told so in the

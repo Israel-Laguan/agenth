@@ -8,7 +8,6 @@ is agentd's. P2 comes before P3.
 | Item | Priority |
 | --- | --- |
 | Send a tool's output as ACP `rawOutput` too. agentd's timeline shows only that field, so it says `failed` without the reason. | P2 |
-| Give up on a silent model sooner. A request may take 10 minutes, which is also agentd's default task deadline, so the run is killed before agenth can retry or say why. | P2 |
 | Memory and process limits for commands. agentd's old worker used one `ulimit` line. | P2 |
 | Try a real local model through agentd. Only a fake model server was used so far. | P2 |
 | Network allowlist for the sandbox: reach only named hosts, instead of all with `-net`. agentd's `internal/sandbox/egress` can be adapted. | P3 |

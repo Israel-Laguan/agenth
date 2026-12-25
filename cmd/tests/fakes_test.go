@@ -16,6 +16,8 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	llmtests "github.com/Israel-Laguan/agenth/internal/llm/tests"
 )
 
 func echoServer() *mcp.Server {
@@ -57,7 +59,7 @@ func newModel(t *testing.T, replies ...string) *fakeModel {
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"choices":[{"message":%s}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`, reply)
+		llmtests.Answer(w, body.Bytes(), fmt.Sprintf(`{"choices":[{"message":%s}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`, reply))
 	}))
 	t.Cleanup(m.Close)
 	return m
