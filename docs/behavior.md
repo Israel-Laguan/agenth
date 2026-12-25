@@ -70,7 +70,8 @@
   up to 4 times in all. For a model on this machine or in a private network it is 10
   minutes, as a slow one is silent while it reads a long prompt. Such a model is one whose
   `base_url` has a private address, a name without a dot, or one that ends in `.local` or
-  `.internal`. Comments that only keep the connection open do not count as data. A reply
+  `.internal`. An API that refused to stream also gets 10 minutes, as it sends nothing until
+  its reply is complete. Comments that only keep the connection open do not count as data. A reply
   that keeps coming may take 30 minutes.
 - **Rate limits:** a 429 is retried for about a minute, or as `Retry-After` says.
   If that is over 5 minutes, the run fails at once.

@@ -314,7 +314,8 @@ func errorText(body json.RawMessage) string {
 // post sends one request. After a failure, attempts is how many tries in all
 // that kind of failure is worth, and wait is how long the API asked us to wait.
 func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts int, wait time.Duration, err error) {
-	ctx, alive, stop := watch(ctx, maxSilence(l.BaseURL))
+	streams := bytes.Contains(body, []byte(`"stream":true`))
+	ctx, alive, stop := watch(ctx, maxSilence(l.BaseURL, streams))
 	defer stop()
 	defer func() {
 		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errSilent) {
@@ -362,7 +363,7 @@ func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts
 		if resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusBadRequest && tooLong.Match(data) {
 			err = fmt.Errorf("%w: %w", ErrTooLong, err)
 		} else if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
-			aboutStream.Match(data) && bytes.Contains(body, []byte(`"stream":true`)) {
+			aboutStream.Match(data) && streams {
 			err = fmt.Errorf("%w: %w", errNoStream, err)
 		}
 		return out, attempts, retryAfter(resp.Header), err

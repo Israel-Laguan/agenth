@@ -21,12 +21,18 @@ import (
 const hostedSilence = 4 * time.Minute
 
 // LocalSilence is the same for a model nearby, which sends nothing while it
-// reads a long prompt, and may be slow at that. Changed in tests.
+// reads a long prompt, and may be slow at that. It also goes for an API that
+// refused to stream, which sends nothing until its reply is complete.
+// shortcut: one that ignores "stream" gets hostedSilence; remember that it did
+// if such an API needs longer. Changed in tests.
 var LocalSilence = 10 * time.Minute
 
 var errSilent = errors.New("the model API sent nothing")
 
-func maxSilence(baseURL string) time.Duration {
+func maxSilence(baseURL string, streams bool) time.Duration {
+	if !streams {
+		return LocalSilence
+	}
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return hostedSilence

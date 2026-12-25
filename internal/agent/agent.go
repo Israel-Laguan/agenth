@@ -522,5 +522,8 @@ func runTool(ctx context.Context, id string, t tools.Tool, args json.RawMessage,
 	if obs.ToolRun != nil {
 		obs.ToolRun(id)
 	}
+	if err := ctx.Err(); err != nil { // the answer can come too late, and file tools do not look
+		return "", err
+	}
 	return t.Run(ctx, args)
 }

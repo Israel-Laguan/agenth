@@ -373,6 +373,7 @@ func TestTimeBudgetStopsARun(t *testing.T) {
 	busy, _ := llmtests.Serve(t, "503|busy", "503|busy") // waits before it asks again
 	command, _ := llmtests.Serve(t, bashOf("(sleep 2; touch survived) & wait"))
 	ask, _ := llmtests.Serve(t, bashOf("touch survived"))
+	late, _ := llmtests.Serve(t, callOf("write_file", map[string]any{"path": "survived", "content": "x"}))
 	var failing []string // the budget ends the last call that may fail
 	for i := range 9 {
 		failing = append(failing, bashOf(fmt.Sprintf("exit %d", i+1)))
@@ -380,7 +381,7 @@ func TestTimeBudgetStopsARun(t *testing.T) {
 	failures, _ := llmtests.Serve(t, append(failing, bashOf("sleep 20"))...)
 	unlimited, _ := llmtests.Serve(t)
 	for name, client := range map[string]llm.Client{
-		"request": {BaseURL: hang.URL}, "retry": busy, "command": command, "permission": ask, "failures": failures,
+		"request": {BaseURL: hang.URL}, "retry": busy, "command": command, "permission": ask, "failures": failures, "late permission": late,
 	} {
 		if name == "retry" {
 			llm.RetryDelay = time.Minute // Serve sets it back
@@ -393,6 +394,12 @@ func TestTimeBudgetStopsARun(t *testing.T) {
 			obs.Allow = func(ctx context.Context, _ string, _ tools.Tool, _ json.RawMessage) (bool, error) {
 				<-ctx.Done()
 				return false, ctx.Err()
+			}
+		}
+		if name == "late permission" {
+			obs.Allow = func(ctx context.Context, _ string, _ tools.Tool, _ json.RawMessage) (bool, error) {
+				<-ctx.Done()
+				return true, nil
 			}
 		}
 		start := time.Now()

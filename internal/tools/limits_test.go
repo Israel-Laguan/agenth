@@ -71,7 +71,12 @@ func TestCommandLimits(t *testing.T) {
 		out, _ := run("ulimit -Su")
 		got, _ := strconv.Atoi(strings.TrimSpace(out))
 		argv := limited("")
-		if want, _ := strconv.Atoi(argv[len(argv)-1]); got < want-2000 || got > want+2000 {
+		want, _ := strconv.Atoi(argv[len(argv)-1])
+		inherited, _ := exec.Command("bash", "-c", "ulimit -Su").Output()
+		if n, err := strconv.Atoi(strings.TrimSpace(string(inherited))); err == nil { // or "unlimited"
+			want = min(want, n)
+		}
+		if got < want-2000 || got > want+2000 {
 			t.Errorf("%s: a limit of %q processes, want about %d", name, out, want)
 		}
 		if out, err := run("ulimit -Su 20; " + fork); err == nil || !strings.Contains(err.Error(), "limit on processes") {

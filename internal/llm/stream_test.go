@@ -13,8 +13,11 @@ func TestOnlyNearbyModelsMayBeSilentForLong(t *testing.T) {
 		if local {
 			want = LocalSilence
 		}
-		if got := maxSilence(url); got != want {
+		if got := maxSilence(url, true); got != want {
 			t.Errorf("%s: %s, want %s", url, got, want)
+		}
+		if got := maxSilence(url, false); got != LocalSilence {
+			t.Errorf("%s without streaming: %s", url, got)
 		}
 	}
 }
