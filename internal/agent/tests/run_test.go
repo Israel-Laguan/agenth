@@ -260,7 +260,7 @@ func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
 	}
 }
 
-// After the last turn the loop does not look at the context again.
+// A cancel during the last call is seen right after it, before the repeat check.
 func TestCancelInTheLastRepeatCheck(t *testing.T) {
 	const turns = turnLimit
 	var calls []string
