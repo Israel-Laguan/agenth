@@ -2,8 +2,10 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -260,5 +262,64 @@ func TestACPErrorCarriesUsage(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "400 Bad Request") || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "usage") != (want != "") {
 			t.Errorf("err %v, want %s", err, want)
 		}
+	}
+}
+
+func TestTurnLimitEndsWithASummary(t *testing.T) {
+	t.Parallel()
+	var replies []string
+	for i := range 100 {
+		replies = append(replies, use("bash", map[string]any{"command": fmt.Sprint("echo ", i)}))
+	}
+	replies = append(replies, say("Half done."))
+	stdout, stderr, err := output(agenth(newModel(t, replies...), "-no-sandbox", "-p", "x", "-C", t.TempDir()))
+	if err == nil || stdout != "Half done.\n" || !strings.HasSuffix(stderr, "agenth: error: stopped after 100 turns\n") {
+		t.Errorf("stdout %q, err %v, stderr %.300q", stdout, err, stderr)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	p := &parent{answer: "always"}
+	conn, stop := startACP(t, newModel(t, replies...), p)
+	defer stop()
+	go func() { // the parent tells of each call, and waits until that is read
+		for range 100 {
+			<-p.started
+		}
+	}()
+	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil || r.StopReason != acp.StopReasonMaxTurnRequests || p.text != "Half done.\n\nstopped after 100 turns" {
+		t.Errorf("stop %q, err %v, text %q", r.StopReason, err, p.text)
+	}
+}
+
+// A spent time budget is no cancel: the parent would not learn that the work is unfinished.
+func TestACPTimeBudget(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m := newModel(t, use("bash", map[string]any{"command": "sleep 20"}), say("next"))
+	p := &parent{answer: "once"}
+	conn, stop := startACP(t, m, p, "AGENTH_RUN_SECONDS=1")
+	defer stop()
+	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []acp.StopReason{acp.StopReasonMaxTurnRequests, acp.StopReasonEndTurn} { // each prompt has its own budget
+		if r, err := conn.Prompt(ctx, acp.PromptRequest{SessionId: s.SessionId, Prompt: []acp.ContentBlock{acp.TextBlock("go")}}); err != nil || r.StopReason != want {
+			t.Errorf("stop %q, err %v; want %q", r.StopReason, err, want)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if want := "stopped: the run used up its time budgetnext"; p.text != want || !slices.Contains(p.updates, "failed") {
+		t.Errorf("text %q, updates %q", p.text, p.updates)
 	}
 }

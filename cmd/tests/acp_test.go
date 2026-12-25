@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -43,7 +44,8 @@ func startRaw(t *testing.T, m *fakeModel, dir string) (raw, string) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	timer := time.AfterFunc(30*time.Second, func() { _ = cmd.Process.Kill() })
+	// Only for a hang: with -race, the 10 MB messages alone take 13 s on an idle machine.
+	timer := time.AfterFunc(2*time.Minute, func() { _ = cmd.Process.Kill() })
 	t.Cleanup(func() {
 		_ = in.Close()
 		_ = cmd.Wait()
@@ -146,15 +148,27 @@ func TestACPCancelRightBehindItsPrompt(t *testing.T) {
 // A parent can also cancel a prompt by its request's id. The next one runs.
 func TestACPCancelByRequest(t *testing.T) {
 	t.Parallel()
-	r, session := startRaw(t, newModel(t, use("bash", map[string]any{"command": "true"}), say("next")), t.TempDir())
-	prompt := `{"jsonrpc":"2.0","id":%s,"method":"session/prompt","params":{"sessionId":"` + session + `","prompt":[{"type":"text","text":"x"}]}}` + "\n"
-	_, _ = fmt.Fprintf(r, prompt, `"p"`)
+	m := newModel(t, use("bash", map[string]any{"command": "true"}), say("next"))
+	answer := m.Config.Handler
+	// Either waiting prompt can be the next to run, also before the cancel for "last" is sent.
+	m.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte(`"content":"last"}]`)) {
+			<-r.Context().Done()
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		answer.ServeHTTP(w, r)
+	})
+	r, session := startRaw(t, m, t.TempDir())
+	prompt := `{"jsonrpc":"2.0","id":%s,"method":"session/prompt","params":{"sessionId":"` + session + `","prompt":[{"type":"text","text":"%s"}]}}` + "\n"
+	_, _ = fmt.Fprintf(r, prompt, `"p"`, "first")
 	_ = r.answer(t) // it asks to run the command
-	_, _ = fmt.Fprintf(r, prompt, "2.0")
+	_, _ = fmt.Fprintf(r, prompt, "2.0", "next")
 	// The first is a request, which cancels nothing. The second spells the id in another way.
 	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","id":3,"method":"$/cancel_request","params":{"requestId":2}}`+"\n")
 	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"\u0070"}}`+"\n")
-	_, _ = fmt.Fprintf(r, prompt, "5")
+	_, _ = fmt.Fprintf(r, prompt, "5", "last")
 	_, _ = io.WriteString(r, `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":5.0}}`+"\n")
 	got := r.answer(t) + r.answer(t) + r.answer(t) + r.answer(t) // in any order
 	for _, want := range []string{`"id":3,"error"`, `"id":"p","result":{"stopReason":"cancelled"`, `"id":2.0,"result":{"stopReason":"end_turn"`, `"id":5,"result":{"stopReason":"cancelled"`} {

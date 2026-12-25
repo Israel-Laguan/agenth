@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Israel-Laguan/agenth/internal/agent"
 	"github.com/Israel-Laguan/agenth/internal/llm"
@@ -259,9 +260,9 @@ func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
 	}
 }
 
-// On the last turn nothing after the repeat check looks at the context.
+// A cancel during the last call is seen right after it, before the repeat check.
 func TestCancelInTheLastRepeatCheck(t *testing.T) {
-	const turns = 100
+	const turns = turnLimit
 	var calls []string
 	for i := range turns {
 		if i%33 == 0 { // the first, two repeats, and the last turn
@@ -282,5 +283,149 @@ func TestCancelInTheLastRepeatCheck(t *testing.T) {
 	}})
 	if !errors.Is(err, context.Canceled) || len(*got) != turns {
 		t.Errorf("err %v after %d requests", err, len(*got))
+	}
+}
+
+// turnLimit is maxTurns of the agent.
+const turnLimit = 100
+
+func busyTurns() (calls []string) {
+	calls = []string{bashOf("seq 99")} // something to remove from a history that is too long
+	for i := range turnLimit - 1 {
+		calls = append(calls, bashOf(fmt.Sprint("echo ", i)))
+	}
+	return calls
+}
+
+func TestSummaryAtTheTurnLimit(t *testing.T) {
+	const answer = `{"choices":[{"message":{"content":"half done"}}]}`
+	call := callOf("write_file", map[string]any{"path": "f", "content": "x"})
+	for name, c := range map[string]struct {
+		last     []string
+		budget   int
+		text     string
+		requests int
+	}{
+		"a summary":           {[]string{answer}, 0, "half done", turnLimit + 1},
+		"text and a call":     {[]string{strings.Replace(call, `"content":null`, `"content":"half done"`, 1)}, 0, "half done", turnLimit + 1},
+		"only a call":         {[]string{strings.Replace(call, `"content":null`, `"content":null,"reasoning":"hmm"`, 1)}, 0, "", turnLimit + 1},
+		"refused":             {[]string{"400|no"}, 0, "", turnLimit + 1},
+		"filtered":            {[]string{strings.Replace(answer, `{"message"`, `{"finish_reason":"content_filter","message"`, 1)}, 0, "", turnLimit + 1},
+		"budget is used up":   {nil, turnLimit * 100, "", turnLimit},
+		"too long once":       {[]string{"413|too long", answer}, 0, "half done", turnLimit + 2},
+		"budget is almost up": {[]string{answer}, turnLimit*100 + 1, "half done", turnLimit + 1},
+	} {
+		client, got := llmtests.Serve(t, append(busyTurns(), c.last...)...)
+		client.RunTokens = c.budget
+		client.Params = map[string]json.RawMessage{"top_p": json.RawMessage("1")}
+		s, dir := session(t, client)
+		text, err := s.Run(context.Background(), "x", agent.Observer{})
+		if text != c.text || !errors.Is(err, agent.ErrMaxTurns) || len(*got) != c.requests {
+			t.Errorf("%s: %q, err %v, %d requests", name, text, err, len(*got))
+		}
+		if _, err := os.Stat(filepath.Join(dir, "f")); err == nil {
+			t.Errorf("%s: the call in the last reply ran", name)
+		}
+		if last := (*got)[len(*got)-1]; c.requests > turnLimit {
+			for _, want := range []string{`"tool_choice":"none"`, `"tools":[`, `"top_p":1`, "has used all its turns"} {
+				if !strings.Contains(last, want) {
+					t.Errorf("%s: the last request lacks %s", name, want)
+				}
+			}
+		}
+		// The session goes on, with tools and without an unanswered call.
+		if text, err := s.Run(context.Background(), "go on", agent.Observer{}); err != nil || text != "done" {
+			t.Errorf("%s: next prompt: %q, %v", name, text, err)
+		}
+		if last := (*got)[len(*got)-1]; c.text == "" && name != "only a call" && strings.Contains(last, "has used all its turns") {
+			t.Errorf("%s: the next prompt is told that no tools run", name)
+		}
+		if last := (*got)[len(*got)-1]; strings.Contains(last, "tool_choice") || strings.Contains(last, "write_file\",\"arguments") ||
+			strings.Count(last, `"tool_calls"`) != strings.Count(last, `"tool_call_id"`) {
+			t.Errorf("%s: next request %s", name, last)
+		}
+	}
+}
+
+func TestCancelInTheSummary(t *testing.T) {
+	client, _ := llmtests.Serve(t, busyTurns()...)
+	s, _ := session(t, client)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	asked := 0
+	text, err := s.Run(ctx, "x", agent.Observer{Asked: func(time.Duration, int, int) {
+		if asked++; asked == turnLimit+1 {
+			cancel()
+		}
+	}})
+	if text != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("%q, %v", text, err)
+	}
+}
+
+// The time budget also stops what is still running, and says that it did.
+func TestTimeBudgetStopsARun(t *testing.T) {
+	hang := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer hang.Close()
+	busy, _ := llmtests.Serve(t, "503|busy", "503|busy") // waits before it asks again
+	command, _ := llmtests.Serve(t, bashOf("(sleep 2; touch survived) & wait"))
+	ask, _ := llmtests.Serve(t, bashOf("touch survived"))
+	late, _ := llmtests.Serve(t, callOf("write_file", map[string]any{"path": "survived", "content": "x"}))
+	var failing []string // the budget ends the last call that may fail
+	for i := range 9 {
+		failing = append(failing, bashOf(fmt.Sprintf("exit %d", i+1)))
+	}
+	failures, _ := llmtests.Serve(t, append(failing, bashOf("sleep 20"))...)
+	unlimited, _ := llmtests.Serve(t)
+	for name, client := range map[string]llm.Client{
+		"request": {BaseURL: hang.URL}, "retry": busy, "command": command, "permission": ask, "failures": failures, "late permission": late,
+	} {
+		if name == "retry" {
+			llm.RetryDelay = time.Minute // Serve sets it back
+		}
+		client.RunTime = 500 * time.Millisecond
+		s, dir := session(t, client)
+		result := ""
+		obs := agent.Observer{ToolEnd: func(_, output string, _ bool) { result = output }}
+		if name == "permission" {
+			obs.Allow = func(ctx context.Context, _ string, _ tools.Tool, _ json.RawMessage) (bool, error) {
+				<-ctx.Done()
+				return false, ctx.Err()
+			}
+		}
+		if name == "late permission" {
+			obs.Allow = func(ctx context.Context, _ string, _ tools.Tool, _ json.RawMessage) (bool, error) {
+				<-ctx.Done()
+				return true, nil
+			}
+		}
+		start := time.Now()
+		_, err := s.Run(context.Background(), "x", obs)
+		if err != llm.ErrRunTime || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: err %v after %s", name, err, time.Since(start))
+		}
+		if name == "command" {
+			if !strings.Contains(result, "time budget") || strings.Contains(result, "killed after") {
+				t.Errorf("the command's result is %q", result)
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "survived")); err == nil {
+			t.Errorf("%s: the command went on", name)
+		}
+	}
+	// Each run has its own budget, and a cancel is still one.
+	unlimited.RunTime = time.Minute
+	s, _ := session(t, unlimited)
+	if text, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || text != "done" {
+		t.Errorf("in time: %q, %v", text, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Run(ctx, "x", agent.Observer{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
 	}
 }

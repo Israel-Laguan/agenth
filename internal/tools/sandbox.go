@@ -36,7 +36,7 @@ func newSandbox(ctx context.Context, dir, keyFile string, net bool) (*sandbox, e
 	b := &sandbox{dir: dir, tmp: tmp, net: net, keys: keys}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if out, err := b.command(ctx, "true").CombinedOutput(); err != nil {
+	if out, err := b.command(ctx, "bash", "-c", "true").CombinedOutput(); err != nil {
 		_ = b.close()
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil, errors.New("sandbox unavailable: bwrap not found; install the bubblewrap package, or use -no-sandbox to run without it")
@@ -67,7 +67,7 @@ func findKeys(dir, path string) (string, error) {
 	return target, nil
 }
 
-func (b *sandbox) command(ctx context.Context, script string) *exec.Cmd {
+func (b *sandbox) command(ctx context.Context, argv ...string) *exec.Cmd {
 	args := []string{
 		"--unshare-all", "--die-with-parent", "--new-session",
 		"--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -90,7 +90,8 @@ func (b *sandbox) command(ctx context.Context, script string) *exec.Cmd {
 	if b.keys != "" {
 		args = append(args, "--ro-bind", "/dev/null", b.keys)
 	}
-	args = append(args, "--chdir", b.dir, "--", "bash", "-c", script)
+	args = append(args, "--chdir", b.dir, "--")
+	args = append(args, argv...)
 	return exec.CommandContext(ctx, "bwrap", args...)
 }
 

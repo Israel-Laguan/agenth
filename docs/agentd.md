@@ -23,6 +23,10 @@
      exec.turn: { default: coder }
    ```
 
+agentd stops a task after `queue.task_deadline`, 10 minutes by default, and then agenth cannot say
+why it was not done. Give the profile a `run_seconds` below that, such as 540, so that agenth stops
+first. Each prompt has its own budget, so leave more room if agentd sends follow-ups.
+
 agentd copies only that profile into each run. The model's commands can still
 read that one key, so use a key with a spending limit.
 
@@ -44,6 +48,7 @@ env:
   AGENTH_BASE_URL: "{{model_url}}/v1"
   AGENTH_MODEL: "{{model}}"
   AGENTH_CONTEXT_TOKENS: "30000"
+  AGENTH_RUN_SECONDS: "540"
 tools: { content_fields: [new] }
 ```
 
@@ -59,6 +64,7 @@ files:
           base_url: "{{model_url}}/v1"
           model: "{{model}}"
           context_tokens: 30000
+          run_seconds: 540
           params: { max_tokens: 4096 }
 ```
 
@@ -66,9 +72,12 @@ agentd picks an agent by stage and by whether the task changes files, so all its
 projects share these routes. The other fields are in agentd's
 [adapter guide](https://github.com/Israel-Laguan/agentd/blob/main/docs/acp-adapters.md).
 
-Two things to know about agentd today:
+Three things to know about agentd today:
 
 - It refuses the tools of every MCP server but its own, so `-mcp` in `args` does not help.
+- Its jail limits the address space of agenth and its commands to 4 GiB (`ulimit -v`), which agenth
+  cannot raise. Java does not start with that, and WebAssembly fails in Node. Raise
+  `sandbox.agent_limits.address_space_bytes` for such projects.
 - Without [this fix](https://github.com/Israel-Laguan/agentd/pull/210) of 2026-12-24, it accepts
   every task the model reports as `completed`, also if agenth says at the end that the last
   command failed or that it stopped the run. With it, such a task goes to a person.

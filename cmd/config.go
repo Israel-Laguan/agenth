@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Israel-Laguan/agenth/internal/llm"
 )
@@ -31,12 +33,18 @@ func configPath() (string, error) {
 type settings struct {
 	Model         string                     `json:"model"`
 	ContextTokens int                        `json:"context_tokens"`
-	RunTokens     *int                       `json:"run_tokens"` // 0 is no limit, also where the profile has one
-	Params        map[string]json.RawMessage `json:"params"`     // copied into the request body
+	RunTokens     *int                       `json:"run_tokens"`  // 0 is no limit, also where the profile has one
+	RunSeconds    *int                       `json:"run_seconds"` // as run_tokens
+	Params        map[string]json.RawMessage `json:"params"`      // copied into the request body
 }
 
 // ownFields are the request fields agenth sets or depends on.
 var ownFields = []string{"model", "messages", "tools", "stream", "n"}
+
+// runTime caps the seconds, as a huge number would overflow and mean no limit.
+func runTime(seconds int) time.Duration {
+	return time.Duration(min(seconds, math.MaxInt32)) * time.Second
+}
 
 func (s settings) check() error {
 	if s.ContextTokens < 0 {
@@ -44,6 +52,9 @@ func (s settings) check() error {
 	}
 	if s.RunTokens != nil && *s.RunTokens < 0 {
 		return errors.New("run_tokens must be a positive number")
+	}
+	if s.RunSeconds != nil && *s.RunSeconds < 0 {
+		return errors.New("run_seconds must be a positive number")
 	}
 	for _, f := range ownFields {
 		if _, ok := s.Params[f]; ok {
@@ -101,6 +112,9 @@ func loadProfile(name, model string) (client llm.Client, note string, err error)
 		if m.RunTokens != nil {
 			use.RunTokens = m.RunTokens
 		}
+		if m.RunSeconds != nil {
+			use.RunSeconds = m.RunSeconds
+		}
 		if m.Params != nil {
 			use.Params = m.Params // replaces, never merges
 		}
@@ -110,6 +124,9 @@ func loadProfile(name, model string) (client llm.Client, note string, err error)
 	client = llm.Client{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: use.Model, ContextTokens: use.ContextTokens, Params: use.Params}
 	if use.RunTokens != nil {
 		client.RunTokens = *use.RunTokens
+	}
+	if use.RunSeconds != nil {
+		client.RunTime = runTime(*use.RunSeconds)
 	}
 	return client, note, nil
 }

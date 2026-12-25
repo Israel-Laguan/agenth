@@ -11,6 +11,7 @@ agenth takes its model from environment variables or from a profile. `agenth -h`
 | `AGENTH_BASE_URL` * | OpenAI-compatible API, `https://api.openai.com/v1` by default |
 | `AGENTH_CONTEXT_TOKENS` * | Drop old tool results past about this size, 100000 by default |
 | `AGENTH_RUN_TOKENS` * | Stop a run once it has used this many tokens. No limit by default |
+| `AGENTH_RUN_SECONDS` * | Stop a run after this many seconds. No limit by default |
 | `AGENTH_PASS_ENV` | More variables that commands may see, as `A,B` |
 
 Those marked * are ignored with `-profile`.
@@ -60,11 +61,14 @@ model its own settings, under its id or under a name you choose:
 
 `agenth -profile openrouter -model quick` uses the same model without thinking.
 
-- The `params`, `context_tokens` and `run_tokens` of an entry replace the profile's. They are
+- The `params`, `context_tokens`, `run_tokens` and `run_seconds` of an entry replace the profile's. They are
   never merged, so repeat what you want to keep. `"params": {}` means none,
-  and so does `"run_tokens": 0`. `"context_tokens": 0` counts as not set.
+  and so do `"run_tokens": 0` and `"run_seconds": 0`. `"context_tokens": 0` counts as not set.
 - A model that is not listed gets the profile's settings.
 - `model`, `messages`, `tools`, `stream` and `n` cannot be in `params`.
+- agenth always streams, with `stream_options: {"include_usage": true}`. `params` can replace `stream_options`,
+  but without the usage `run_tokens` has nothing to count. If an API answers with a 400 or 422
+  about that, each request is made again without streaming.
 - Many APIs ignore a misspelled field in `params` without an error. agenth prints
   the params in use when it starts, so check them there.
 - Thinking usually counts towards the output limit, so leave room for it.

@@ -207,7 +207,7 @@ func (a *acpAgent) Prompt(_ context.Context, p acp.PromptRequest) (acp.PromptRes
 		// The parent may count a report the model made before, so tell it too.
 		meta, _ := acp.NewMeta(map[string]any{unverifiedKey: err.Error()}) // a string always encodes
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn, Usage: usage, Meta: meta}, nil
-	case errors.Is(err, agent.ErrStuck), errors.Is(err, agent.ErrRepeating), errors.Is(err, agent.ErrFailing), errors.Is(err, agent.ErrMaxTurns), errors.Is(err, llm.ErrRunTokens):
+	case errors.Is(err, agent.ErrStuck), errors.Is(err, agent.ErrRepeating), errors.Is(err, agent.ErrFailing), errors.Is(err, agent.ErrMaxTurns), errors.Is(err, llm.ErrRunTokens), errors.Is(err, llm.ErrRunTime):
 		explain()
 		return acp.PromptResponse{StopReason: acp.StopReasonMaxTurnRequests, Usage: usage}, nil
 	case errors.Is(err, agent.ErrMaxTokens):

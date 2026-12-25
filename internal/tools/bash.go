@@ -105,11 +105,12 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 	if seconds, _ := args.Timeout.Float64(); seconds > 0 {
 		timeout = time.Duration(min(seconds, maxTimeout.Seconds()) * float64(time.Second))
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("killed after %s", timeout))
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "-c", args.Command)
+	argv := limited(args.Command)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if box != nil {
-		cmd = box.command(ctx, args.Command)
+		cmd = box.command(ctx, argv...)
 	}
 	cmd.Dir = dir
 	cmd.Env = append(bashEnv(), left.mark)
@@ -121,7 +122,10 @@ func runBash(ctx context.Context, dir string, box *sandbox, left *groups, raw js
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
 	if ctx.Err() == context.DeadlineExceeded {
-		err = fmt.Errorf("killed after %s", timeout)
+		err = context.Cause(ctx) // the run can end first, by its time budget
+	}
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		err = explainLimit(err, out.String())
 	}
 	if ctx.Err() != nil || cmd.Process == nil {
 		return out.String(), err

@@ -117,7 +117,7 @@ func TestStartupErrors(t *testing.T) {
 		t.Errorf("-h printed %q, err %v", stdout, err)
 	}
 	for _, name := range strings.Fields(`-p -f -profile -model -C -mcp -net -no-sandbox -require-change -version -h
-		AGENTH_MODEL AGENTH_API_KEY AGENTH_BASE_URL AGENTH_CONTEXT_TOKENS AGENTH_RUN_TOKENS AGENTH_PASS_ENV`) {
+		AGENTH_MODEL AGENTH_API_KEY AGENTH_BASE_URL AGENTH_CONTEXT_TOKENS AGENTH_RUN_TOKENS AGENTH_RUN_SECONDS AGENTH_PASS_ENV`) {
 		if !slices.Contains(strings.Fields(stdout), name) {
 			t.Errorf("-h does not explain %s", name)
 		}
@@ -190,10 +190,12 @@ func TestOldResultsAreTrimmed(t *testing.T) {
 	if n := strings.Count(m.last(), `"tool_call_id"`); n != 3 || !strings.Contains(m.last(), "old result removed") {
 		t.Errorf("%d results in history, want 3 with a marker", n)
 	}
-	cmd = agenth(m, "-p", "x")
-	cmd.Env = append(cmd.Env, "AGENTH_CONTEXT_TOKENS=lots")
-	if _, stderr, err := output(cmd); err == nil || !strings.Contains(stderr, "positive number") {
-		t.Errorf("bad limit: %q, %v", stderr, err)
+	for _, bad := range []string{"AGENTH_CONTEXT_TOKENS=lots", "AGENTH_RUN_SECONDS=10m"} {
+		cmd = agenth(m, "-p", "x")
+		cmd.Env = append(cmd.Env, bad)
+		if _, stderr, err := output(cmd); err == nil || !strings.Contains(stderr, "positive number") {
+			t.Errorf("%s: %q, %v", bad, stderr, err)
+		}
 	}
 }
 

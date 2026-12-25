@@ -106,7 +106,8 @@ func TestContentAsList(t *testing.T) {
 			t.Fatalf("stop %q, err %v", r.StopReason, err)
 		}
 	}
-	if n := strings.Count(m.last(), `"content":`+parts); n != 2 {
+	joined := `"content":[{"thinking":[{"type":"text","text":"hmm"}],"type":"thinking"},{"text":"42","type":"text"}]` // it came in pieces
+	if n := strings.Count(m.last(), joined); n != 2 {
 		t.Errorf("%d lists sent back, want 2: %s", n, m.last())
 	}
 	p.mu.Lock()
@@ -126,7 +127,7 @@ func TestThinkingIsSentBack(t *testing.T) {
 	if err != nil || stdout != "the answer\n" {
 		t.Fatalf("stdout %q, stderr %q, err %v", stdout, stderr, err)
 	}
-	for _, want := range []string{`"reasoning":"why"`, `"reasoning_content":""`, `"reasoning_details":[{"type":"x","data":"abc"}]`, `"extra_content":{"google":{"thought_signature":"sig"}}`} {
+	for _, want := range []string{`"reasoning":"why"`, `"reasoning_content":""`, `"reasoning_details":[{"data":"abc","type":"x"}]`, `"extra_content":{"google":{"thought_signature":"sig"}}`} {
 		if !strings.Contains(m.last(), want) {
 			t.Errorf("request lacks %s: %s", want, m.last())
 		}
