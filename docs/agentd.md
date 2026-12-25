@@ -72,9 +72,12 @@ agentd picks an agent by stage and by whether the task changes files, so all its
 projects share these routes. The other fields are in agentd's
 [adapter guide](https://github.com/Israel-Laguan/agentd/blob/main/docs/acp-adapters.md).
 
-Two things to know about agentd today:
+Three things to know about agentd today:
 
 - It refuses the tools of every MCP server but its own, so `-mcp` in `args` does not help.
+- Its jail limits the address space of agenth and its commands to 4 GiB (`ulimit -v`), which agenth
+  cannot raise. Java does not start with that, and WebAssembly fails in Node. Raise
+  `sandbox.agent_limits.address_space_bytes` for such projects.
 - Without [this fix](https://github.com/Israel-Laguan/agentd/pull/210) of 2026-12-24, it accepts
   every task the model reports as `completed`, also if agenth says at the end that the last
   command failed or that it stopped the run. With it, such a task goes to a person.

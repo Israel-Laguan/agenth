@@ -23,6 +23,8 @@ The sandbox does not cover:
   if they are inside the working directory.
 - Secrets in files `bash` can read, such as `~/.aws`: what it prints goes to the
   model. Without the sandbox, a command can also find hidden variables.
+- A command that uses up memory or processes on purpose. The
+  [limits](behavior.md#tools-and-mcp) are for accidents, and a command can raise them.
 - Files changed in the working directory, such as build scripts or `.git/hooks`,
   when you run them yourself later.
 - Local services that listen on a socket file outside `/run` and `/tmp`.
