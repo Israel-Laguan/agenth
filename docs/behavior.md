@@ -54,6 +54,10 @@
 - **Token budget:** `run_tokens` in the profile, or `AGENTH_RUN_TOKENS`, stops a run
   before the next request once it has used that many tokens, input included. There
   is no limit by default, and no effect if the API reports no usage.
+- **Time budget:** `run_seconds` in the profile, or `AGENTH_RUN_SECONDS`, stops a run
+  after that time, also in the middle of a model request, a command or an MCP call. The
+  time the parent takes to allow a call counts too. Over ACP each prompt has its own
+  budget, and the stop reason is `max_turn_requests`. There is no limit by default.
 - **Rate limits:** a 429 is retried for about a minute, or as `Retry-After` says.
   If that is over 5 minutes, the run fails at once.
 

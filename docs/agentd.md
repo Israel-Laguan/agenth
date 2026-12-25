@@ -23,6 +23,10 @@
      exec.turn: { default: coder }
    ```
 
+agentd stops a task after `queue.task_deadline`, 10 minutes by default, and then agenth cannot say
+why it was not done. Give the profile a `run_seconds` below that, such as 540, so that agenth stops
+first. Each prompt has its own budget, so leave more room if agentd sends follow-ups.
+
 agentd copies only that profile into each run. The model's commands can still
 read that one key, so use a key with a spending limit.
 
@@ -44,6 +48,7 @@ env:
   AGENTH_BASE_URL: "{{model_url}}/v1"
   AGENTH_MODEL: "{{model}}"
   AGENTH_CONTEXT_TOKENS: "30000"
+  AGENTH_RUN_SECONDS: "540"
 tools: { content_fields: [new] }
 ```
 
@@ -59,6 +64,7 @@ files:
           base_url: "{{model_url}}/v1"
           model: "{{model}}"
           context_tokens: 30000
+          run_seconds: 540
           params: { max_tokens: 4096 }
 ```
 

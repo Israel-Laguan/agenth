@@ -79,7 +79,7 @@ type mcpServer struct {
 func (m *mcpServer) connect(ctx context.Context) error {
 	var transport mcp.Transport
 	stop := func() {}
-	ctx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, mcpConnectTimeout, fmt.Errorf("no answer after %s", mcpConnectTimeout))
 	defer cancel()
 	switch {
 	case m.config.Stdio != nil:
@@ -119,7 +119,7 @@ func (m *mcpServer) connect(ctx context.Context) error {
 	// know and never answer.
 	conn, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 	if ctx.Err() == context.DeadlineExceeded {
-		err = fmt.Errorf("no answer after %s", mcpConnectTimeout)
+		err = context.Cause(ctx)
 	}
 	if err != nil {
 		stop()
@@ -239,12 +239,12 @@ func toolName(server, tool string) string {
 var errNoResult = errors.New("MCP server failed")
 
 func callMCP(ctx context.Context, conn *mcp.ClientSession, name string, args json.RawMessage) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, mcpCallTimeout, fmt.Errorf("no answer after %s", mcpCallTimeout))
 	defer cancel()
 	res, err := conn.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			err = fmt.Errorf("no answer after %s", mcpCallTimeout)
+			err = context.Cause(ctx)
 		}
 		return "", fmt.Errorf("%w: %w", errNoResult, err)
 	}

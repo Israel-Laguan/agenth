@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -56,6 +57,8 @@ Environment:
                     drop old tool results past about this size (default 100000)
   AGENTH_RUN_TOKENS *
                     stop a run once it has used this many tokens (default: no limit)
+  AGENTH_RUN_SECONDS *
+                    stop a run after this many seconds (default: no limit)
   AGENTH_PASS_ENV   more variables commands may see, as A,B (others are hidden)
 
 With -p and -f, commands run without asking, in a bubblewrap sandbox (Linux):
@@ -179,11 +182,10 @@ func run(ctx context.Context, args []string) error {
 
 func envLLM() (llm.Client, error) {
 	client := llm.Client{BaseURL: os.Getenv("AGENTH_BASE_URL"), APIKey: os.Getenv("AGENTH_API_KEY"), Model: os.Getenv("AGENTH_MODEL")}
-	for _, name := range []string{"AGENTH_CONTEXT_TOKENS", "AGENTH_RUN_TOKENS"} {
-		to := &client.ContextTokens
-		if name == "AGENTH_RUN_TOKENS" {
-			to = &client.RunTokens
-		}
+	seconds := 0
+	for name, to := range map[string]*int{
+		"AGENTH_CONTEXT_TOKENS": &client.ContextTokens, "AGENTH_RUN_TOKENS": &client.RunTokens, "AGENTH_RUN_SECONDS": &seconds,
+	} {
 		v := os.Getenv(name)
 		if v == "" {
 			continue
@@ -194,6 +196,7 @@ func envLLM() (llm.Client, error) {
 		}
 		*to = n
 	}
+	client.RunTime = time.Duration(seconds) * time.Second
 	return client, nil
 }
 

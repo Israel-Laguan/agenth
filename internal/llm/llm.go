@@ -25,6 +25,8 @@ type Client struct {
 	ContextTokens int
 	// RunTokens stops a run that has used this many; 0 means no limit.
 	RunTokens int
+	// RunTime stops a run that has taken this long; 0 means no limit.
+	RunTime time.Duration
 	// Params are more fields for the request body.
 	Params map[string]json.RawMessage
 
@@ -166,6 +168,9 @@ var ErrTooLong = errors.New("the history is too long for the model")
 
 // ErrRunTokens means the run used up Client.RunTokens.
 var ErrRunTokens = errors.New("stopped: the run used up its token budget")
+
+// ErrRunTime means the run took Client.RunTime.
+var ErrRunTime = errors.New("stopped: the run used up its time budget")
 
 // tooLong matches how OpenAI, Mistral, Anthropic, llama.cpp and others say that.
 var tooLong = regexp.MustCompile(`(?i)context.?(length|window|size)|(prompt|input|request) is too (long|large)|too large for model`)

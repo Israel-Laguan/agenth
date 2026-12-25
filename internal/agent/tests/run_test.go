@@ -359,3 +359,58 @@ func TestCancelInTheSummary(t *testing.T) {
 		t.Errorf("%q, %v", text, err)
 	}
 }
+
+// The time budget also stops what is still running, and says that it did.
+func TestTimeBudgetStopsARun(t *testing.T) {
+	hang := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+	}))
+	defer hang.Close()
+	busy, _ := llmtests.Serve(t, "503|busy", "503|busy") // waits before it asks again
+	command, _ := llmtests.Serve(t, bashOf("(sleep 2; touch survived) & wait"))
+	ask, _ := llmtests.Serve(t, bashOf("touch survived"))
+	unlimited, _ := llmtests.Serve(t)
+	for name, client := range map[string]llm.Client{
+		"request": {BaseURL: hang.URL}, "retry": busy, "command": command, "permission": ask,
+	} {
+		if name == "retry" {
+			llm.RetryDelay = time.Minute // Serve sets it back
+		}
+		client.RunTime = 500 * time.Millisecond
+		s, dir := session(t, client)
+		result := ""
+		obs := agent.Observer{ToolEnd: func(_, output string, _ bool) { result = output }}
+		if name == "permission" {
+			obs.Allow = func(ctx context.Context, _ string, _ tools.Tool, _ json.RawMessage) (bool, error) {
+				<-ctx.Done()
+				return false, ctx.Err()
+			}
+		}
+		start := time.Now()
+		_, err := s.Run(context.Background(), "x", obs)
+		if err != llm.ErrRunTime || time.Since(start) > 5*time.Second {
+			t.Errorf("%s: err %v after %s", name, err, time.Since(start))
+		}
+		if name == "command" {
+			if !strings.Contains(result, "time budget") || strings.Contains(result, "killed after") {
+				t.Errorf("the command's result is %q", result)
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "survived")); err == nil {
+			t.Errorf("%s: the command went on", name)
+		}
+	}
+	// Each run has its own budget, and a cancel is still one.
+	unlimited.RunTime = time.Minute
+	s, _ := session(t, unlimited)
+	if text, err := s.Run(context.Background(), "x", agent.Observer{}); err != nil || text != "done" {
+		t.Errorf("in time: %q, %v", text, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Run(ctx, "x", agent.Observer{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+}

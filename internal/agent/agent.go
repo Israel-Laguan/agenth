@@ -199,7 +199,17 @@ func (s *Session) Forgot() bool { return s.forgot }
 
 // Run works on prompt until the model stops calling tools, and returns its last reply.
 // The reply can come with an error that says why the work does not count as done.
-func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string, error) {
+func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (text string, err error) {
+	if s.client.RunTime > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, s.client.RunTime, llm.ErrRunTime)
+		defer cancel()
+		defer func() { // whatever the deadline stopped says so in its own way
+			if context.Cause(ctx) == llm.ErrRunTime && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, llm.ErrRunTime)) {
+				err = llm.ErrRunTime
+			}
+		}()
+	}
 	start, startTokens := len(s.messages), s.Tokens
 	forgot := s.forgot
 	if s.forgot = false; forgot {

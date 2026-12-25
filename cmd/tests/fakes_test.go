@@ -150,9 +150,10 @@ func (p *parent) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 	return nil
 }
 
-func startACP(t *testing.T, m *fakeModel, p *parent) (*acp.ClientSideConnection, func()) {
+func startACP(t *testing.T, m *fakeModel, p *parent, env ...string) (*acp.ClientSideConnection, func()) {
 	p.started, p.prompted = make(chan struct{}, 10), make(chan struct{}, 10)
 	cmd := agenth(m)
+	cmd.Env = append(cmd.Env, env...)
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
