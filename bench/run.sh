@@ -35,7 +35,7 @@ copy() {
 # passes <task> <dir> <log>: the agent has kept to the task, and its own tests and
 # the hidden one pass, on a copy and offline.
 passes() {
-  local dir name file
+  local dir name file tests
   dir=$(mktemp -d "$tmp/XXXXXXXXXX") # a new one, as the tests of the last agent may have locked theirs
   cp -r "$2/." "$dir"
   chmod -R u+rwX "$dir"
@@ -43,8 +43,10 @@ passes() {
   for name in $(cat "$bench/tasks/$1/seed"/*.go.txt | sed -n 's/^func \([A-Za-z0-9_]*\)(.*/\1/p'); do
     grep -qs "^func $name(" "$dir"/*.go || { echo "lost function: $name" >"$3"; return 1; }
   done
+  # The code of its tests, without strings and comments.
+  tests=$(perl -0777 -pe 's{"(?:\\.|[^"\\\n])*"|`[^`]*`|\x27(?:\\.|[^\x27\\\n])+\x27|//[^\n]*|/\*.*?\*/}{ }gs' "$dir"/*_test.go 2>/dev/null) || true
   for name in $(cat "$bench/tasks/$1/tested"); do
-    grep -Pqs "^(?!\s*//).*\b$name\b" "$dir"/*_test.go || { echo "no test uses $name" >"$3"; return 1; }
+    grep -qw "$name" <<<"$tests" || { echo "no test uses $name" >"$3"; return 1; }
   done
   for file in "$bench/tasks/$1/seed"/*.md.txt; do
     [ ! -f "$file" ] || cmp "$file" "$dir/$(basename "$file" .txt)" >"$3" 2>&1 || return 1
@@ -177,7 +179,7 @@ for run in $(seq "$runs"); do
       inside "$work" timeout -k 10 "$limit" "${cmd[@]}" "$(cat "$bench/tasks/$task/prompt.md")" >"$out/$name.log" 2>&1 || code=$?
       seconds=$((SECONDS - begin))
 
-      if grep -q 'Rate limit exceeded: free-models-per-day' "$out/$name.log"; then
+      if [[ $agent =~ ^(agenth|opencode|cline)$ ]] && grep -q 'Rate limit exceeded: free-models-per-day' "$out/$name.log"; then
         echo "stopped: OpenRouter's daily limit for free models is used up, $name does not count" >&2
         break 3
       fi

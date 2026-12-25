@@ -9,7 +9,7 @@ bench/run.sh agenth opencode cline    # the same free model in all three
 bench/run.sh agenth claude agy codex  # these three only run their own models
 ```
 
-You need Linux, Go, bubblewrap 0.12.0 or later, and the other agents installed. Every run is a real model call:
+You need Linux, Go, Perl, bubblewrap 0.12.0 or later, and the other agents installed. Every run is a real model call:
 free models have a daily limit of requests, and agy, codex and claude use your login and its quota.
 
 | Variable | Meaning | Default |
@@ -20,12 +20,12 @@ free models have a daily limit of requests, and agy, codex and claude use your l
 | `RUNS` | Runs per agent and task | 3 |
 | `TIMEOUT` | Seconds per run | 600 |
 
-Ctrl-C stops the agent and the whole round.
+Ctrl-C stops the agent and the whole round, except what agy may have started outside the sandbox (see below).
 
 ## What counts as a pass
 
 - The hidden test passes, and so do the agent's own tests.
-- The agent's tests name the function the task asked for, outside a comment line.
+- The agent's tests name the function the task asked for, outside comments and strings.
 - Every function that was there at the start still exists, and `FORMAT.md` is unchanged where a task has one.
 
 It does not check which file the new code is in, and it trusts agents not to cheat on purpose: their test files
@@ -69,7 +69,7 @@ The mean time in the summary is of passed runs only.
   with their login**, which also has their settings. claude runs with `--safe-mode`, which ignores them.
   codex and agy use them, so there your rules, plugins and MCP servers do count.
 - agy also reaches your session bus, as its login is in the keyring. Through it, it can start programs outside
-  the sandbox.
+  the sandbox. Ctrl-C and the time limit do not stop those, and they could change the kept files after the check.
 - **opencode and cline have your OpenRouter key in their environment**, so the commands they run can read it and
   send it out, and it can end up in the logs, which only your user can read. Use a key with a spending limit.
 - **What stays open:** the network, with servers on your computer and, on many systems, your X display, and
