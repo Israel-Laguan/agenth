@@ -197,7 +197,9 @@ func TestStreamingCanBeRefused(t *testing.T) {
 		if strings.Contains(reply, "upstream") {
 			want = 1
 		}
-		if _, err := client.Complete(context.Background(), nil, nil); err == nil || len(*got) != want || strings.Contains(err.Error(), "refused") {
+		// A tool can have a field of that name.
+		tool := json.RawMessage(`{"type":"function","function":{"name":"f","parameters":{"properties":{"stream":true}}}}`)
+		if _, err := client.Complete(context.Background(), nil, []any{tool}); err == nil || len(*got) != want || strings.Contains(err.Error(), "refused") {
 			t.Errorf("%s: %d requests, err %v", reply, len(*got), err)
 		}
 	}

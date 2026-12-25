@@ -211,7 +211,8 @@ func (l Client) Complete(ctx context.Context, messages []Message, tools []any) (
 	var failed Usage
 	tries := map[int]int{} // by limit, so a wait for a rate limit does not use up the tries of a broken reply
 	for {
-		out, attempts, wait, err := l.post(ctx, body)
+		_, streams := req["stream"]
+		out, attempts, wait, err := l.post(ctx, body, streams)
 		out.Failed = failed
 		if errors.Is(err, errNoStream) {
 			delete(req, "stream")
@@ -313,8 +314,7 @@ func errorText(body json.RawMessage) string {
 
 // post sends one request. After a failure, attempts is how many tries in all
 // that kind of failure is worth, and wait is how long the API asked us to wait.
-func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts int, wait time.Duration, err error) {
-	streams := bytes.Contains(body, []byte(`"stream":true`))
+func (l Client) post(ctx context.Context, body []byte, streams bool) (out Completion, attempts int, wait time.Duration, err error) {
 	ctx, alive, stop := watch(ctx, maxSilence(l.BaseURL, streams))
 	defer stop()
 	defer func() {
