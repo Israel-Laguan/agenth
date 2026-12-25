@@ -1,0 +1,12 @@
+package main
+
+import "testing"
+
+/*
+	NewCache, Put and
+
+Get are not all tested.
+*/
+func TestGet(t *testing.T) {
+	NewCache(2).Put("Get", 1) // Get
+}

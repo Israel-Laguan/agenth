@@ -16,7 +16,7 @@ func readFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 	var args struct {
 		Path string `json:"path"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decode(raw, &args); err != nil {
 		return "", err
 	}
 	return ReadText(root, relative(dir, args.Path))
@@ -78,7 +78,7 @@ func writeFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		Path    string  `json:"path"`
 		Content *string `json:"content"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decode(raw, &args); err != nil {
 		return "", err
 	}
 	if args.Content == nil {
@@ -110,7 +110,7 @@ func editFile(root *os.Root, dir string, raw json.RawMessage) (string, error) {
 		Old  string  `json:"old"`
 		New  *string `json:"new"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decode(raw, &args); err != nil {
 		return "", err
 	}
 	if args.Old == "" || args.New == nil {

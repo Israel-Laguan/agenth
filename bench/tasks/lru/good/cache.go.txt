@@ -1,0 +1,34 @@
+package main
+
+import "slices"
+
+// Cache keeps the capacity most recently used keys, oldest first in order.
+type Cache struct {
+	capacity int
+	values   map[string]int
+	order    []string
+}
+
+func NewCache(capacity int) *Cache { return &Cache{capacity: capacity, values: map[string]int{}} }
+
+func (c *Cache) use(key string) {
+	c.order = slices.DeleteFunc(c.order, func(k string) bool { return k == key })
+	c.order = append(c.order, key)
+}
+
+func (c *Cache) Put(key string, value int) {
+	c.values[key] = value
+	c.use(key)
+	if len(c.order) > c.capacity {
+		delete(c.values, c.order[0])
+		c.order = c.order[1:]
+	}
+}
+
+func (c *Cache) Get(key string) (int, bool) {
+	value, ok := c.values[key]
+	if ok {
+		c.use(key)
+	}
+	return value, ok
+}

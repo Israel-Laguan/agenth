@@ -1,0 +1,58 @@
+package main
+
+import (
+	"context"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAgentdCheck(t *testing.T) {
+	for in, want := range map[string]int{"": 0, "one": 1, "one\n": 1, "a\nb": 2, "a\nb\n": 2, "\n": 1, "\n\n": 2} {
+		if got := CountLines(in); got != want {
+			t.Errorf("CountLines(%q) = %d, want %d", in, got, want)
+		}
+	}
+	if CountChars("héllo") != 5 || CountWords("a b") != 2 {
+		t.Error("CountChars or CountWords is wrong")
+	}
+	// The CLI runs as a user runs it: its own process, so package-level flags
+	// and an os.Exit of its own are fine.
+	wc := filepath.Join(t.TempDir(), "wc")
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", wc, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	run := func(stdin string, option ...string) string {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, wc, option...)
+		cmd.Stdin = strings.NewReader(stdin)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Errorf("wc %q: %v", option, err)
+		}
+		return string(out)
+	}
+	// Words around the number are fine, but another number is not: a CLI that
+	// ignores the option, or always prints all counts, fails.
+	number := regexp.MustCompile(`[0-9]+`)
+	for _, c := range []struct{ stdin, option, want string }{
+		{"one two three\nfour\n", "-l", "2"},
+		{"a\nb\nc d", "-l", "3"},
+		{"héllo world", "-c", "11"},
+		{"éé a b", "-c", "6"},
+	} {
+		if got := run(c.stdin, c.option); !slices.Equal(number.FindAllString(got, -1), []string{c.want}) {
+			t.Errorf("wc %s printed %q for %q, want only the number %s", c.option, got, c.stdin, c.want)
+		}
+	}
+	for stdin, want := range map[string]string{"one two three\nfour\n": "4", "a b\n": "2"} {
+		if got := run(stdin); !slices.Contains(number.FindAllString(got, -1), want) {
+			t.Errorf("wc printed %q for %q, want the word count %s", got, stdin, want)
+		}
+	}
+}

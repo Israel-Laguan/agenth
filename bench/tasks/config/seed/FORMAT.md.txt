@@ -1,0 +1,8 @@
+# Config format
+
+- One `key = value` per line. Spaces around the key and the value are dropped.
+- The value is everything after the first `=`, so it may contain `=` and `#`.
+- A blank line, or a line whose first non-space character is `#`, is skipped.
+- A value in double quotes loses the quotes and keeps the spaces inside them.
+- When a key appears twice, the last one wins.
+- Any other line is an error whose text contains `line N`, counting from 1.

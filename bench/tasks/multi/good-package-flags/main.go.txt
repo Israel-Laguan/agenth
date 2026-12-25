@@ -1,0 +1,31 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+)
+
+var (
+	lines = flag.Bool("l", false, "print the line count")
+	chars = flag.Bool("c", false, "print the character count")
+)
+
+func main() {
+	flag.Parse()
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	switch text := string(data); {
+	case *lines:
+		fmt.Println(CountLines(text))
+	case *chars:
+		fmt.Println(CountChars(text))
+	default:
+		fmt.Println(CountWords(text))
+	}
+	os.Exit(0)
+}

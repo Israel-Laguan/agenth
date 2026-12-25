@@ -2,6 +2,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,7 @@ import (
 	acp "github.com/coder/acp-go-sdk"
 )
 
-// ErrBadArgs means the bash tool was called wrongly, so no command ran.
+// ErrBadArgs means the bash tool was called without a usable command.
 var ErrBadArgs = errors.New("bad arguments")
 
 // Tool is one function the model can call.
@@ -139,8 +140,16 @@ func builtinTools(root *os.Root, dir string, box *sandbox, left *groups) []Tool 
 	}
 }
 
+// decode reads the arguments of a call into args. An unknown one is an error: a
+// command with a "workdir" would otherwise run in the wrong folder.
+func decode(raw json.RawMessage, args any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(args)
+}
+
 func object(required []string, props map[string]any) map[string]any {
-	return map[string]any{"type": "object", "properties": props, "required": required}
+	return map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}
 }
 
 func prop(kind, description string) map[string]any {
