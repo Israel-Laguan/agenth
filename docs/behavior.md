@@ -47,6 +47,10 @@
   the model is warned after 5. Going back to a call after a file changed is not a
   repeat, and neither is a command with `sleep`, so work and waiting go on.
   An MCP call may take 5 minutes.
+- **Turn limit:** after turn 100 the model gets one more request, to say what is done and
+  what is left. No tool runs then. The run still counts as failed: the exit code is 1, and
+  over ACP the stop reason is `max_turn_requests`. There is no summary if the token budget
+  is used up or that request fails.
 - **Token budget:** `run_tokens` in the profile, or `AGENTH_RUN_TOKENS`, stops a run
   before the next request once it has used that many tokens, input included. There
   is no limit by default, and no effect if the API reports no usage.

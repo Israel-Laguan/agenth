@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Israel-Laguan/agenth/internal/agent"
 	"github.com/Israel-Laguan/agenth/internal/llm"
@@ -261,7 +262,7 @@ func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
 
 // On the last turn nothing after the repeat check looks at the context.
 func TestCancelInTheLastRepeatCheck(t *testing.T) {
-	const turns = 100
+	const turns = turnLimit
 	var calls []string
 	for i := range turns {
 		if i%33 == 0 { // the first, two repeats, and the last turn
@@ -282,5 +283,79 @@ func TestCancelInTheLastRepeatCheck(t *testing.T) {
 	}})
 	if !errors.Is(err, context.Canceled) || len(*got) != turns {
 		t.Errorf("err %v after %d requests", err, len(*got))
+	}
+}
+
+// turnLimit is maxTurns of the agent.
+const turnLimit = 100
+
+func busyTurns() (calls []string) {
+	calls = []string{bashOf("seq 99")} // something to remove from a history that is too long
+	for i := range turnLimit - 1 {
+		calls = append(calls, bashOf(fmt.Sprint("echo ", i)))
+	}
+	return calls
+}
+
+func TestSummaryAtTheTurnLimit(t *testing.T) {
+	const answer = `{"choices":[{"message":{"content":"half done"}}]}`
+	call := callOf("write_file", map[string]any{"path": "f", "content": "x"})
+	for name, c := range map[string]struct {
+		last     []string
+		budget   int
+		text     string
+		requests int
+	}{
+		"a summary":           {[]string{answer}, 0, "half done", turnLimit + 1},
+		"text and a call":     {[]string{strings.Replace(call, `"content":null`, `"content":"half done"`, 1)}, 0, "half done", turnLimit + 1},
+		"only a call":         {[]string{strings.Replace(call, `"content":null`, `"content":null,"reasoning":"hmm"`, 1)}, 0, "", turnLimit + 1},
+		"refused":             {[]string{"400|no"}, 0, "", turnLimit + 1},
+		"filtered":            {[]string{strings.Replace(answer, `{"message"`, `{"finish_reason":"content_filter","message"`, 1)}, 0, "", turnLimit + 1},
+		"budget is used up":   {nil, turnLimit * 100, "", turnLimit},
+		"too long once":       {[]string{"413|too long", answer}, 0, "half done", turnLimit + 2},
+		"budget is almost up": {[]string{answer}, turnLimit*100 + 1, "half done", turnLimit + 1},
+	} {
+		client, got := llmtests.Serve(t, append(busyTurns(), c.last...)...)
+		client.RunTokens = c.budget
+		client.Params = map[string]json.RawMessage{"top_p": json.RawMessage("1")}
+		s, dir := session(t, client)
+		text, err := s.Run(context.Background(), "x", agent.Observer{})
+		if text != c.text || !errors.Is(err, agent.ErrMaxTurns) || len(*got) != c.requests {
+			t.Errorf("%s: %q, err %v, %d requests", name, text, err, len(*got))
+		}
+		if _, err := os.Stat(filepath.Join(dir, "f")); err == nil {
+			t.Errorf("%s: the call in the last reply ran", name)
+		}
+		if last := (*got)[len(*got)-1]; c.requests > turnLimit {
+			for _, want := range []string{`"tool_choice":"none"`, `"tools":[`, `"top_p":1`, "has used all its turns"} {
+				if !strings.Contains(last, want) {
+					t.Errorf("%s: the last request lacks %s", name, want)
+				}
+			}
+		}
+		// The session goes on, with tools and without an unanswered call.
+		if text, err := s.Run(context.Background(), "go on", agent.Observer{}); err != nil || text != "done" {
+			t.Errorf("%s: next prompt: %q, %v", name, text, err)
+		}
+		if last := (*got)[len(*got)-1]; strings.Contains(last, "tool_choice") || strings.Contains(last, "write_file\",\"arguments") ||
+			strings.Count(last, `"tool_calls"`) != strings.Count(last, `"tool_call_id"`) {
+			t.Errorf("%s: next request %s", name, last)
+		}
+	}
+}
+
+func TestCancelInTheSummary(t *testing.T) {
+	client, _ := llmtests.Serve(t, busyTurns()...)
+	s, _ := session(t, client)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	asked := 0
+	text, err := s.Run(ctx, "x", agent.Observer{Asked: func(time.Duration, int, int) {
+		if asked++; asked == turnLimit+1 {
+			cancel()
+		}
+	}})
+	if text != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("%q, %v", text, err)
 	}
 }

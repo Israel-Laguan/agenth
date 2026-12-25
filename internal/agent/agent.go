@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,6 +44,7 @@ const (
 
 var (
 	// ErrMaxTurns means the model was still calling tools after maxTurns turns.
+	// It comes with the model's summary, if there is one.
 	ErrMaxTurns = fmt.Errorf("stopped after %d turns", maxTurns)
 	// ErrStuck means the model kept making the same calls and getting the same results.
 	ErrStuck = fmt.Errorf("stopped: the same tool calls gave the same results %d times in a row", maxSame)
@@ -84,6 +86,8 @@ const forgotten = "[Your previous task in this session was stopped, and its mess
 
 const cutCall = `error: your reply was cut at its output token limit, so none of its tool calls ran. ` +
 	`Make smaller calls, for example write a long file in several parts.`
+
+const outOfTurns = "\n\n[This run has used all its turns, so no more tools run. Do not call one. Reply now with a summary: what is done, what is left, and what to know to go on.]"
 
 const keepsFailing = "\n\n[Every tool call has failed for several turns. Stop and find the cause, then try a different approach.]"
 
@@ -221,62 +225,27 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 		if s.client.RunTokens > 0 && s.Tokens-startTokens >= s.client.RunTokens {
 			return "", llm.ErrRunTokens
 		}
-		if s.shrink(s.client.ContextTokens * bytesPerToken) {
+		out, shrunk, err := s.ask(ctx, s.client, obs, startTokens)
+		if shrunk {
 			clear(seen) // the model may need the removed results again
-		}
-		out, err := s.complete(ctx, obs, s.Tokens-startTokens)
-		for errors.Is(err, llm.ErrTooLong) && s.shrink(s.size()/2) {
-			clear(seen)
-			out, err = s.complete(ctx, obs, s.Tokens-startTokens)
 		}
 		if err != nil {
 			return "", err
 		}
-		s.Turns++
 		reply := out.Choices[0].Message
 		for i := range reply.ToolCalls {
 			if reply.ToolCalls[i].ID == "" {
 				reply.ToolCalls[i].ID = rand.Text()[:9] // Mistral wants 9 characters
 			}
 		}
-		reply.Role = "assistant"
-		text := ""
-		if reply.Content != nil {
-			text = *reply.Content
-		}
-		thought := ""
-		for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
-			if r != nil && strings.TrimSpace(thought) == "" {
-				thought = *r
-			}
-		}
-		if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
-			reply.Parts = nil // without text they are only thinking
-			if !out.Choices[0].Cut() {
-				// Some servers put the whole answer here, such as vLLM with the wrong
-				// reasoning parser. In a content list the answer has a part of its own,
-				// so thinking alone there (reply.Thinking) is no answer.
-				text, thought = thought, ""
-			}
-		}
-		if thought += reply.Thinking; strings.TrimSpace(thought) != "" && obs.Thought != nil {
-			obs.Thought(thought)
-		}
-		if text != "" && obs.Text != nil {
-			obs.Text(text)
-		}
+		text := show(&reply, out.Choices[0].Cut(), obs)
 		if out.Choices[0].FinishReason == "content_filter" {
 			s.forgot = forgot || slices.ContainsFunc(s.messages[start:], func(m llm.Message) bool { return m.Role == "tool" })
 			s.messages = s.messages[:start] // ACP asks for this, and the filter would stop it again
 			return text, ErrRefused
 		}
 		if len(reply.ToolCalls) == 0 {
-			reply.Content = &text
-			if strings.TrimSpace(text) == "" {
-				stored := emptyReply
-				reply.Content = &stored
-			}
-			s.messages = append(s.messages, reply)
+			s.addAnswer(reply, text)
 			if out.Choices[0].Cut() {
 				return text, ErrMaxTokens
 			}
@@ -302,6 +271,7 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			s.messages = append(s.messages, llm.Message{Role: "user", Content: &reminder})
 			continue
 		}
+		reply.Role = "assistant"
 		s.messages = append(s.messages, reply)
 		// Every call gets a result, even after a cancel: the API rejects a
 		// history with unanswered calls, and the session may go on.
@@ -361,7 +331,76 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (string,
 			return "", ErrFailing
 		}
 	}
-	return "", ErrMaxTurns
+	return s.summarize(ctx, obs, startTokens)
+}
+
+// summarize gives the model one last turn to say what is done and what is left.
+// Whatever comes of it, the run has failed with ErrMaxTurns, unless ctx has ended.
+func (s *Session) summarize(ctx context.Context, obs Observer, startTokens int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if s.client.RunTokens > 0 && s.Tokens-startTokens >= s.client.RunTokens {
+		return "", ErrMaxTurns
+	}
+	s.addToLastResult(outOfTurns)
+	// Without "tools", some APIs reject a history that has calls.
+	client := s.client
+	client.Params = map[string]json.RawMessage{}
+	maps.Copy(client.Params, s.client.Params)
+	client.Params["tool_choice"] = json.RawMessage(`"none"`)
+	out, _, err := s.ask(ctx, client, obs, startTokens)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil || out.Choices[0].FinishReason == "content_filter" {
+		return "", ErrMaxTurns
+	}
+	reply := out.Choices[0].Message
+	text := show(&reply, out.Choices[0].Cut(), obs)
+	reply.ToolCalls = nil // some servers ignore tool_choice, and a call without a result breaks the history
+	s.addAnswer(reply, text)
+	return text, ErrMaxTurns
+}
+
+// show passes a reply on to obs, and returns its text.
+func show(reply *llm.Message, cut bool, obs Observer) string {
+	text := ""
+	if reply.Content != nil {
+		text = *reply.Content
+	}
+	thought := ""
+	for _, r := range []*string{reply.ReasoningContent, reply.Reasoning} {
+		if r != nil && strings.TrimSpace(thought) == "" {
+			thought = *r
+		}
+	}
+	if len(reply.ToolCalls) == 0 && strings.TrimSpace(text) == "" {
+		reply.Parts = nil // without text they are only thinking
+		if !cut {
+			// Some servers put the whole answer here, such as vLLM with the wrong
+			// reasoning parser. In a content list the answer has a part of its own,
+			// so thinking alone there (reply.Thinking) is no answer.
+			text, thought = thought, ""
+		}
+	}
+	if thought += reply.Thinking; strings.TrimSpace(thought) != "" && obs.Thought != nil {
+		obs.Thought(thought)
+	}
+	if text != "" && obs.Text != nil {
+		obs.Text(text)
+	}
+	return text
+}
+
+// addAnswer puts a reply without tool calls into the history.
+func (s *Session) addAnswer(reply llm.Message, text string) {
+	reply.Role, reply.Content = "assistant", &text
+	if strings.TrimSpace(text) == "" {
+		stored := emptyReply
+		reply.Content, reply.Parts = &stored, nil
+	}
+	s.messages = append(s.messages, reply)
 }
 
 // addToLastResult tells the model something as part of a tool's result, as some
@@ -372,10 +411,24 @@ func (s *Session) addToLastResult(note string) {
 	last.Content = &text
 }
 
+// ask is one turn: it asks the model, with a shorter history if that is needed.
+// startTokens is what the session had used before the run.
+func (s *Session) ask(ctx context.Context, client llm.Client, obs Observer, startTokens int) (out llm.Completion, shrunk bool, err error) {
+	shrunk = s.shrink(client.ContextTokens * bytesPerToken)
+	out, err = s.complete(ctx, client, obs, s.Tokens-startTokens)
+	for errors.Is(err, llm.ErrTooLong) && s.shrink(s.size()/2) {
+		shrunk = true
+		out, err = s.complete(ctx, client, obs, s.Tokens-startTokens)
+	}
+	if err == nil {
+		s.Turns++
+	}
+	return out, shrunk, err
+}
+
 // complete asks the model once, and counts the tokens of failed tries too.
 // used is what the run has used before.
-func (s *Session) complete(ctx context.Context, obs Observer, used int) (llm.Completion, error) {
-	client := s.client
+func (s *Session) complete(ctx context.Context, client llm.Client, obs Observer, used int) (llm.Completion, error) {
 	if client.RunTokens > 0 {
 		client.RunTokens = max(client.RunTokens-used, 1) // 0 would be no limit
 	}
