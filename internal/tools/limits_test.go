@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,7 @@ func TestCommandLimits(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("needs perl")
 	}
-	defer func(m, p int) { maxMemory, spareProcesses = m, p }(maxMemory, spareProcesses)
+	defer func(m int) { maxMemory = m }(maxMemory)
 	boxes := map[string]*sandbox{"no sandbox": nil}
 	if err := exec.Command("bwrap", "--unshare-all", "--ro-bind", "/", "/", "true").Run(); err == nil {
 		dir := t.TempDir()
@@ -43,8 +44,9 @@ func TestCommandLimits(t *testing.T) {
 			defer func() { _ = left.kill() }()
 			return runBash(context.Background(), dir, box, left, raw)
 		}
-		maxMemory, spareProcesses = 4<<20, 4096
-		if out, err := run("ulimit -Sd; ulimit -Hd; " + grab); err != nil || !strings.HasPrefix(out, "4194304\nunlimited\n200000000") {
+		maxMemory = 4 << 20
+		hard, _ := exec.Command("bash", "-c", "ulimit -Hd").Output()
+		if out, err := run("ulimit -Sd; ulimit -Hd; " + grab); err != nil || !strings.HasPrefix(out, "4194304\n"+string(hard)+"200000000") {
 			t.Errorf("%s: %q, %v", name, out, err)
 		}
 		if out, err := run(fork); err != nil {
@@ -64,19 +66,18 @@ func TestCommandLimits(t *testing.T) {
 		if out, err := run("ulimit -Sd hard; " + grab); err != nil {
 			t.Errorf("%s: a raised limit: %q, %v", name, out, err)
 		}
-		maxMemory, spareProcesses = 4<<20, 0
-		spareProcesses = 20 - threadLimit()
-		if out, err := run(fork); err == nil || !strings.Contains(err.Error(), "limit on processes") {
+		maxMemory = 4 << 20
+		// Other programs start and end threads between two looks at their number.
+		out, _ := run("ulimit -Su")
+		got, _ := strconv.Atoi(strings.TrimSpace(out))
+		argv := limited("")
+		if want, _ := strconv.Atoi(argv[len(argv)-1]); got < want-2000 || got > want+2000 {
+			t.Errorf("%s: a limit of %q processes, want about %d", name, out, want)
+		}
+		if out, err := run("ulimit -Su 20; " + fork); err == nil || !strings.Contains(err.Error(), "limit on processes") {
 			t.Errorf("%s: 50 processes with a limit of 20: %q, %v", name, out, err)
 		}
 	}
-}
-
-// threadLimit is the limit on processes that commands get.
-func threadLimit() (n int) {
-	argv := limited("")
-	_ = json.Unmarshal([]byte(argv[len(argv)-1]), &n)
-	return n
 }
 
 func TestLowerLimitStays(t *testing.T) {

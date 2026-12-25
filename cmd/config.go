@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,11 @@ type settings struct {
 
 // ownFields are the request fields agenth sets or depends on.
 var ownFields = []string{"model", "messages", "tools", "stream", "n"}
+
+// runTime caps the seconds, as a huge number would overflow and mean no limit.
+func runTime(seconds int) time.Duration {
+	return time.Duration(min(seconds, math.MaxInt32)) * time.Second
+}
 
 func (s settings) check() error {
 	if s.ContextTokens < 0 {
@@ -120,7 +126,7 @@ func loadProfile(name, model string) (client llm.Client, note string, err error)
 		client.RunTokens = *use.RunTokens
 	}
 	if use.RunSeconds != nil {
-		client.RunTime = time.Duration(*use.RunSeconds) * time.Second
+		client.RunTime = runTime(*use.RunSeconds)
 	}
 	return client, note, nil
 }

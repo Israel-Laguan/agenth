@@ -283,7 +283,8 @@ func TestTurnLimitEndsWithASummary(t *testing.T) {
 	conn, stop := startACP(t, newModel(t, replies...), p)
 	defer stop()
 	go func() { // the parent tells of each call, and waits until that is read
-		for range p.started {
+		for range 100 {
+			<-p.started
 		}
 	}()
 	s, err := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acp.McpServer{}})

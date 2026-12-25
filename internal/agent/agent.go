@@ -302,6 +302,9 @@ func (s *Session) Run(ctx context.Context, prompt string, obs Observer) (text st
 			}
 			fmt.Fprintf(&untimed, "%q %q %q\n", call.Function.Name, call.Function.Arguments, result)
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err // it made the calls fail, so do not blame the model below
+		}
 		if turn.String() != last {
 			last, same = turn.String(), 1
 		} else if !waiting {
@@ -360,10 +363,14 @@ func (s *Session) summarize(ctx context.Context, obs Observer, startTokens int) 
 	maps.Copy(client.Params, s.client.Params)
 	client.Params["tool_choice"] = json.RawMessage(`"none"`)
 	out, _, err := s.ask(ctx, client, obs, startTokens)
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if err != nil || out.Choices[0].FinishReason == "content_filter" {
+	if err != nil || ctx.Err() != nil || out.Choices[0].FinishReason == "content_filter" {
+		// The next prompt has its own turns, so the note would be wrong there.
+		last := &s.messages[len(s.messages)-1]
+		text := strings.TrimSuffix(*last.Content, outOfTurns)
+		last.Content = &text
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", ErrMaxTurns
 	}
 	reply := out.Choices[0].Message

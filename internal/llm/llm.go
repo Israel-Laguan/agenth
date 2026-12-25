@@ -336,10 +336,13 @@ func (l Client) post(ctx context.Context, body []byte) (out Completion, attempts
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var data []byte
-	if resp.StatusCode == http.StatusOK && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+	if resp.StatusCode == http.StatusOK && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		data, err = readStream(resp.Body, alive)
 	} else { // some servers ignore "stream"
-		data, err = io.ReadAll(resp.Body)
+		data, err = io.ReadAll(aliveReader{resp.Body, alive})
+	}
+	if err != nil {
+		_ = json.Unmarshal(data, &out) // the usage, if there is any
 	}
 	if errors.Is(err, errShape) {
 		return out, 0, 0, fmt.Errorf("model API: %w", err)

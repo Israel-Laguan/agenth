@@ -66,7 +66,8 @@ model its own settings, under its id or under a name you choose:
   and so do `"run_tokens": 0` and `"run_seconds": 0`. `"context_tokens": 0` counts as not set.
 - A model that is not listed gets the profile's settings.
 - `model`, `messages`, `tools`, `stream` and `n` cannot be in `params`.
-- agenth always streams, with `stream_options: {"include_usage": true}`. If an API answers with a 400 or 422
+- agenth always streams, with `stream_options: {"include_usage": true}`. `params` can replace `stream_options`,
+  but without the usage `run_tokens` has nothing to count. If an API answers with a 400 or 422
   about that, each request is made again without streaming.
 - Many APIs ignore a misspelled field in `params` without an error. agenth prints
   the params in use when it starts, so check them there.

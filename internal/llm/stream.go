@@ -31,7 +31,7 @@ func maxSilence(baseURL string) time.Duration {
 	if err != nil {
 		return hostedSilence
 	}
-	host := u.Hostname()
+	host := strings.ToLower(u.Hostname())
 	ip := net.ParseIP(host)
 	if ip != nil && (ip.IsLoopback() || ip.IsPrivate()) || ip == nil && !strings.Contains(host, ".") ||
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
@@ -48,6 +48,21 @@ func watch(ctx context.Context, limit time.Duration) (_ context.Context, alive, 
 		timer.Stop()
 		cancel(nil)
 	}
+}
+
+// aliveReader calls alive when it reads more than the blanks that some routers
+// send to keep a connection open.
+type aliveReader struct {
+	io.Reader
+	alive func()
+}
+
+func (r aliveReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if len(bytes.TrimSpace(p[:n])) > 0 {
+		r.alive()
+	}
+	return n, err
 }
 
 // chunk is one event of a stream.
@@ -78,6 +93,7 @@ type object = map[string]json.RawMessage
 
 // readStream puts the pieces of a reply together, into what the API would have
 // sent without streaming. A reply that broke off has an error in its choice.
+// An error comes with the usage that the API has reported until then.
 // alive is called for each event, but not for a comment: a router can send those
 // for as long as the model behind it hangs.
 // shortcut: each "data:" line is taken for a whole event, as every API sends it;
@@ -88,11 +104,15 @@ func readStream(r io.Reader, alive func()) ([]byte, error) {
 	var parts, details []object
 	var calls []callPiece
 	text, started, done := "", false, false
+	fail := func(err error) ([]byte, error) {
+		used, _ := json.Marshal(Completion{Usage: out.Usage})
+		return used, err
+	}
 	lines := bufio.NewReader(r)
 	for !done {
 		line, err := lines.ReadBytes('\n')
 		if err != nil && err != io.EOF {
-			return nil, err
+			return fail(err)
 		}
 		ended := err == io.EOF
 		data, isData := bytes.CutPrefix(line, []byte("data:"))
@@ -107,7 +127,7 @@ func readStream(r io.Reader, alive func()) ([]byte, error) {
 		default:
 			alive()
 			if err := json.Unmarshal(data, &c); err != nil {
-				return nil, fmt.Errorf("%w: %w", errShape, err)
+				return fail(fmt.Errorf("%w: %w", errShape, err))
 			}
 		}
 		if c.Usage.TotalTokens > 0 {
@@ -143,13 +163,13 @@ func readStream(r io.Reader, alive func()) ([]byte, error) {
 					parts, text = append(parts, textPart(text)), ""
 				}
 				if parts, err = addParts(parts, d.Content); err != nil {
-					return nil, fmt.Errorf("%w: %w", errShape, err)
+					return fail(fmt.Errorf("%w: %w", errShape, err))
 				}
 				continue
 			}
 			var s string
 			if len(d.Content) > 0 && json.Unmarshal(d.Content, &s) != nil {
-				return nil, fmt.Errorf("%w: content is %.100s", errShape, d.Content)
+				return fail(fmt.Errorf("%w: content is %.100s", errShape, d.Content))
 			}
 			if parts == nil {
 				text += s

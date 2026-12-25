@@ -10,11 +10,10 @@ import (
 
 // The limits stop accidents, not an attacker: a command may raise them.
 // shortcut: memory is per process, so many together can still use it all; use a
-// cgroup when that matters. Changed in tests.
-var (
-	maxMemory      = 4 << 20 // in KiB
-	spareProcesses = 4096
-)
+// cgroup when that matters.
+const spareProcesses = 4096
+
+var maxMemory = 4 << 20 // in KiB. Changed in tests.
 
 // limitScript runs $1 with at most $2 KiB of memory for each process, and $3
 // processes and threads. It never raises a limit that is already there.

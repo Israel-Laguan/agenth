@@ -260,7 +260,7 @@ func TestCancelInTheChangeCheckIsNoSuccess(t *testing.T) {
 	}
 }
 
-// On the last turn nothing after the repeat check looks at the context.
+// After the last turn the loop does not look at the context again.
 func TestCancelInTheLastRepeatCheck(t *testing.T) {
 	const turns = turnLimit
 	var calls []string
@@ -337,6 +337,9 @@ func TestSummaryAtTheTurnLimit(t *testing.T) {
 		if text, err := s.Run(context.Background(), "go on", agent.Observer{}); err != nil || text != "done" {
 			t.Errorf("%s: next prompt: %q, %v", name, text, err)
 		}
+		if last := (*got)[len(*got)-1]; c.text == "" && name != "only a call" && strings.Contains(last, "has used all its turns") {
+			t.Errorf("%s: the next prompt is told that no tools run", name)
+		}
 		if last := (*got)[len(*got)-1]; strings.Contains(last, "tool_choice") || strings.Contains(last, "write_file\",\"arguments") ||
 			strings.Count(last, `"tool_calls"`) != strings.Count(last, `"tool_call_id"`) {
 			t.Errorf("%s: next request %s", name, last)
@@ -370,9 +373,14 @@ func TestTimeBudgetStopsARun(t *testing.T) {
 	busy, _ := llmtests.Serve(t, "503|busy", "503|busy") // waits before it asks again
 	command, _ := llmtests.Serve(t, bashOf("(sleep 2; touch survived) & wait"))
 	ask, _ := llmtests.Serve(t, bashOf("touch survived"))
+	var failing []string // the budget ends the last call that may fail
+	for i := range 9 {
+		failing = append(failing, bashOf(fmt.Sprintf("exit %d", i+1)))
+	}
+	failures, _ := llmtests.Serve(t, append(failing, bashOf("sleep 20"))...)
 	unlimited, _ := llmtests.Serve(t)
 	for name, client := range map[string]llm.Client{
-		"request": {BaseURL: hang.URL}, "retry": busy, "command": command, "permission": ask,
+		"request": {BaseURL: hang.URL}, "retry": busy, "command": command, "permission": ask, "failures": failures,
 	} {
 		if name == "retry" {
 			llm.RetryDelay = time.Minute // Serve sets it back

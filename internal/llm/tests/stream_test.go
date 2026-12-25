@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +32,7 @@ func streamed(t *testing.T, streams ...[]string) (client llm.Client, requests *[
 		}
 		events := streams[0]
 		streams = streams[1:]
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Content-Type", "Text/Event-Stream; charset=utf-8")
 		for _, event := range events {
 			switch {
 			case event == "wait":
@@ -138,7 +141,7 @@ func TestBrokenStreamsAreRetried(t *testing.T) {
 		if !strings.Contains(strings.Join(reasons, "|"), c.reason) {
 			t.Errorf("%s: reasons %q, want %q", name, reasons, c.reason)
 		}
-		if strings.HasPrefix(name, "e") && out.Failed.TotalTokens != 3 {
+		if slices.Contains(c.events, usage) && out.Failed.TotalTokens != 3 {
 			t.Errorf("%s: %d tokens counted", name, out.Failed.TotalTokens)
 		}
 	}
@@ -146,6 +149,30 @@ func TestBrokenStreamsAreRetried(t *testing.T) {
 	client, got := streamed(t, []string{"wait", delta(`"content":"a"`), "wait", delta(`"content":"b"`), "wait", delta(`"content":"c"`), "wait", stop})
 	if out, err := client.Complete(context.Background(), nil, nil); err != nil || len(*got) != 1 || *out.Choices[0].Message.Content != "abc" {
 		t.Errorf("slow: %d requests, err %v", len(*got), err)
+	}
+	// The same goes for an API that ignores "stream", but blanks are no data.
+	for piece, want := range map[string]int{`"content":"done",`: 1, "  ": 2} {
+		var requests atomic.Int32
+		web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{`)
+			slow := requests.Add(1) == 1
+			for i := 0; slow && i < 4; i++ {
+				_, _ = fmt.Fprint(w, piece)
+				w.(http.Flusher).Flush()
+				time.Sleep(60 * time.Millisecond)
+			}
+			_, _ = fmt.Fprint(w, `"role":"assistant"}}]}`)
+		}))
+		client := client
+		client.BaseURL = web.URL
+		tries := 1
+		client.Retry = func(string) { tries++ }
+		if _, err := client.Complete(context.Background(), nil, nil); err != nil || tries != want {
+			t.Errorf("plain JSON with %q: %d tries, want %d, err %v", piece, tries, want, err)
+		}
+		web.Close()
 	}
 	// What agenth cannot read would come again, and cost tokens each time.
 	client, got = streamed(t, []string{delta(`"content":7`)})

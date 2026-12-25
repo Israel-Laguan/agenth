@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 	"unicode"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -196,7 +195,7 @@ func envLLM() (llm.Client, error) {
 		}
 		*to = n
 	}
-	client.RunTime = time.Duration(seconds) * time.Second
+	client.RunTime = runTime(seconds)
 	return client, nil
 }
 

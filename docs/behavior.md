@@ -27,8 +27,8 @@
   is stopped when the session ends, even if it used `setsid` or agenth was killed with
   `kill -9`. Only a process that also cleared its environment is missed, and on macOS
   one that left its process group. In the sandbox it ends with the command.
-- **Limits for commands:** each process of a command may use 4 GiB of memory
-  (`ulimit -Sd`), and all together about 4096 processes and threads more than already run
+- **Limits for commands:** each process of a command may use 4 GiB of private
+  memory (`ulimit -Sd`, which leaves out shared memory and mapped files), and all together about 4096 processes and threads more than already run
   (`ulimit -Su`), with and without the sandbox. A lower limit that is already set stays.
   If a command fails and its output looks like one of these limits, the model is told so,
   and how to raise it. They are for accidents: a command can raise them, and many
